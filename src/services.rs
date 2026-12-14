@@ -198,14 +198,14 @@ impl Connection {
         let mut pending = vec![self];
         while let Some(connection) = pending.pop() {
             for op in &connection.services.consumes {
+                let dependency = current
+                    .connections
+                    .get(&op.connection)
+                    .ok_or(AppError::NotFound)?;
+                let target = operation(&dependency.queries, &op.name, &op.variant, op.version)?;
+                dependency.authorize_query(state, user, target).await?;
                 if checked.insert(&op.connection) {
-                    crate::Registry::authorize_query_scope(state, user, &op.connection).await?;
-                    pending.push(
-                        current
-                            .connections
-                            .get(&op.connection)
-                            .ok_or(AppError::NotFound)?,
-                    );
+                    pending.push(dependency);
                 }
             }
         }

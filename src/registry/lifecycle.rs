@@ -133,10 +133,13 @@ impl Registry {
                     .await?;
                 let conn =
                     Self::launch(&row.id, row.instance, request.settings, package, digest).await?;
-                if let Some(plan) = &conn.services.storage {
+                if conn.services.storage.is_some() || !conn.permissions.is_empty() {
                     let mut db = registry.pool.get().await.map_err(internal)?;
                     db.transaction::<_, anyhow::Error, _>(async |db| {
-                        plan.migrate(db, conn.instance).await
+                        if let Some(plan) = &conn.services.storage {
+                            plan.migrate(db, conn.instance).await?;
+                        }
+                        conn.record_permissions(db).await
                     })
                     .await
                     .map_err(internal)?;
@@ -543,8 +546,11 @@ impl Registry {
                 .execute(db)
                 .await?
             };
-            if count == 1 && let Some(plan) = &conn.services.storage {
-                plan.migrate(db, instance).await?;
+            if count == 1 {
+                if let Some(plan) = &conn.services.storage {
+                    plan.migrate(db, instance).await?;
+                }
+                conn.record_permissions(db).await?;
             }
             Ok(count == 1)
         }).await.map_err(internal)?;

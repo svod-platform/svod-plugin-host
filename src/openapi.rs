@@ -10,7 +10,8 @@ use utoipa::openapi::{
 };
 use utoipa::{PartialSchema, ToSchema};
 
-use crate::{Query, Registry, Scalar, manifest::Fields};
+use crate::{Connection, Query, Registry, Scalar, manifest::Fields};
+use svod_plugin_rbac::PermissionSet;
 
 impl PartialSchema for Scalar {
     fn schema() -> RefOr<Schema> {
@@ -86,14 +87,18 @@ fn field(ty: &Scalar, allows_null: bool) -> RefOr<Schema> {
     schema.into()
 }
 
-pub(crate) fn document(id: &str, version: &str, queries: &[Query]) -> OpenApi {
+pub(crate) fn document<'a>(
+    id: &str,
+    version: &str,
+    queries: impl IntoIterator<Item = &'a Query>,
+) -> OpenApi {
     let mut doc = OpenApi::new(Info::new(id, version), Paths::new());
     let mut components = Components::new();
     components.add_security_scheme(
         "pluginSession",
         SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(COOKIE))),
     );
-    for q in queries.iter().filter(|q| q.publish) {
+    for q in queries.into_iter().filter(|q| q.publish) {
         let key = format!("plugin.{id}.{}.{}.v{}", q.name, q.variant, q.version);
         let input = format!("{key}.Input");
         let row = format!("{key}.Row");
@@ -116,7 +121,12 @@ pub(crate) fn document(id: &str, version: &str, queries: &[Query]) -> OpenApi {
                 "application/json",
                 Content::new(Some(Array::new(Ref::from_schema_name(row)))),
             );
+        let required = std::iter::once("queries.execute")
+            .chain(q.required_permissions.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
         let operation = OperationBuilder::new()
+            .description(Some(format!("Требуются все права на {id}: {required}")))
             .tag(id)
             .operation_id(Some(key))
             .security(SecurityRequirement::new(
@@ -138,12 +148,38 @@ pub(crate) fn document(id: &str, version: &str, queries: &[Query]) -> OpenApi {
     doc
 }
 
-impl Registry {
-    pub fn extend_openapi(&self, document: &mut OpenApi) {
-        let snapshot = self.snapshot();
-        for connection in snapshot.connections.values() {
-            document.merge(connection.document.clone());
+impl Connection {
+    pub(crate) fn visible_document(&self, access: &PermissionSet) -> OpenApi {
+        let allowed = |query: &Query| access.allows_all(&query.required_permissions, &self.id);
+        if self.queries.iter().filter(|q| q.publish).all(allowed) {
+            return self.document.clone();
         }
+        document(
+            &self.id,
+            &self.version,
+            self.queries.iter().filter(|q| allowed(q)),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl svod_kernel::plugin::LiveOpenApi for Registry {
+    async fn extend(
+        &self,
+        state: &svod_kernel::AppState,
+        user: &svod_kernel::domain::access::AuthUser,
+        document: &mut OpenApi,
+    ) -> svod_kernel::error::ApiResult<()> {
+        if user.is_guest() || user.uid().is_empty() {
+            return Ok(());
+        }
+        let access = PermissionSet::load(state, user).await?;
+        for connection in self.snapshot().connections.values() {
+            if access.allows("queries.execute", &connection.id) {
+                document.merge(connection.visible_document(&access));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -146,9 +146,12 @@ async fn services(
     admin(&user)?;
     let snapshot = state.require::<Registry>().snapshot();
     let conn = snapshot.connections.get(&id).ok_or(AppError::NotFound)?;
-    Ok(Json(
-        serde_json::to_value(&conn.services).map_err(svod_kernel::storage::internal)?,
-    ))
+    let mut services =
+        serde_json::to_value(&conn.services).map_err(svod_kernel::storage::internal)?;
+    services["command_permissions"] = serde_json::json!(&conn.command_permissions);
+    services["ui_permissions"] = serde_json::json!(&conn.ui_permissions);
+    services["blob_permissions"] = serde_json::json!(&conn.blob_permissions);
+    Ok(Json(services))
 }
 
 #[utoipa::path(post, path="/api/v1/plugin-host/connections/{id}/commands/{name}", tag="PluginHost",
@@ -160,11 +163,14 @@ async fn command(
     Path((id, name)): Path<(String, String)>,
     Json(payload): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    admin(&user)?;
     let (_, connection) =
-        Registry::authorized_connection(&state, &user, &id, "queries.execute", None).await?;
+        Registry::authorized_connection(&state, &user, &id, "commands.execute", None).await?;
     if !connection.services.commands.contains(&name) {
         return Err(AppError::NotFound);
+    }
+    match connection.command_permissions.get(&name) {
+        Some(required) => svod_plugin_rbac::authorize_all(&state, &user, &id, required).await?,
+        None => admin(&user)?,
     }
     let delivery = Delivery {
         kind: Kind::Command.into(),
@@ -331,11 +337,15 @@ async fn spec(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let (_, connection) =
-        Registry::authorized_connection(&state, &user, &id, "queries.execute", None).await?;
+    let access = svod_plugin_rbac::PermissionSet::load(&state, &user).await?;
+    if !access.allows("queries.execute", &id) {
+        return Err(AppError::Forbidden);
+    }
+    let snapshot = state.require::<Registry>().snapshot();
+    let connection = snapshot.connections.get(&id).ok_or(AppError::NotFound)?;
     Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(&connection.document),
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(connection.visible_document(&access)),
     )
         .into_response())
 }
@@ -354,16 +364,37 @@ async fn queries(
 ) -> ApiResult<Json<Discovery>> {
     signed_in(&user)?;
     let current = state.require::<Registry>().snapshot();
-    let mut connections: BTreeMap<_, _> = current
-        .visible_connections(&state, &user, "queries.execute", |_| true)
-        .await?
-        .map(|connection| (connection.id.clone(), connection.queries.clone()))
-        .collect();
-    let visible: std::collections::BTreeSet<_> = connections.keys().cloned().collect();
-    for query in connections.values_mut().flatten() {
-        query
-            .relations
-            .retain(|_, link| visible.contains(&link.connection));
+    let access = svod_plugin_rbac::PermissionSet::load(&state, &user).await?;
+    let mut connections = BTreeMap::new();
+    for connection in current
+        .connections
+        .values()
+        .filter(|c| access.allows("queries.execute", &c.id))
+    {
+        let mut queries = Vec::new();
+        for contract in connection
+            .queries
+            .iter()
+            .filter(|q| access.allows_all(&q.required_permissions, &connection.id))
+        {
+            let mut query = contract.clone();
+            query.relations.retain(|_, link| {
+                access.allows("queries.execute", &link.connection)
+                    && current
+                        .connections
+                        .get(&link.connection)
+                        .is_some_and(|target| {
+                            target.queries.iter().any(|q| {
+                                link.matches_target(contract, q)
+                                    && access.allows_all(&q.required_permissions, &link.connection)
+                            })
+                        })
+            });
+            queries.push(query);
+        }
+        if !queries.is_empty() {
+            connections.insert(connection.id.clone(), queries);
+        }
     }
     Ok(Json(Discovery {
         revision: current.revision,

@@ -5,9 +5,12 @@ use anyhow::{Result, ensure};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use svod_plugin_rbac::PermissionDefinition;
 use utoipa::ToSchema;
 
 use crate::settings::Config;
+
+mod permissions;
 
 const MAX_TYPE_DEPTH: usize = 8;
 const MAX_TYPE_NODES: usize = 512;
@@ -67,6 +70,9 @@ pub struct Query {
     pub fields: Fields,
     #[serde(default)]
     pub publish: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(required = false)]
+    pub required_permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schema(required = false)]
     pub relations: BTreeMap<String, Relation>,
@@ -84,6 +90,14 @@ pub(crate) struct Manifest {
     pub query_batch: bool,
     #[serde(default)]
     pub queries: Vec<Query>,
+    #[serde(default)]
+    pub permissions: Vec<PermissionDefinition>,
+    #[serde(default, deserialize_with = "permissions::operation_permissions")]
+    pub command_permissions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub ui_permissions: Vec<String>,
+    #[serde(default, deserialize_with = "permissions::operation_permissions")]
+    pub blob_permissions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub config: Config,
     #[serde(default)]
@@ -181,6 +195,7 @@ impl Query {
                 variants.insert((&q.name, &q.variant)),
                 "Конфликт вариантов запроса"
             );
+            permissions::validate_required(&q.required_permissions)?;
             let mut remaining = MAX_TYPE_NODES;
             ensure!(
                 !q.fields.is_empty()
@@ -240,6 +255,7 @@ impl Manifest {
         );
         Query::validate_catalog(&self.package, &self.queries)?;
         self.services.validate()?;
+        self.validate_permissions()?;
         self.events.validate()
     }
 

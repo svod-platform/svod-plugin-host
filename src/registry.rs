@@ -18,7 +18,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     storage::PgPool,
 };
-use svod_plugin_rbac::{allowed_scopes, authorize};
+use svod_plugin_rbac::{PermissionDefinition, authorize};
 use svod_plugin_sdk::Client;
 use tokio::{
     fs,
@@ -44,6 +44,10 @@ pub struct Connection {
     pub version: String,
     pub directory: PathBuf,
     pub queries: Vec<Query>,
+    pub permissions: Vec<PermissionDefinition>,
+    pub ui_permissions: Vec<String>,
+    pub(crate) command_permissions: BTreeMap<String, Vec<String>>,
+    pub(crate) blob_permissions: BTreeMap<String, Vec<String>>,
     pub(crate) document: utoipa::openapi::OpenApi,
     pub(crate) client: Client,
     pub(crate) services: Services,
@@ -97,8 +101,7 @@ impl Connection {
         args: Value,
         budget: Option<Budget>,
     ) -> ApiResult<Vec<Value>> {
-        Registry::authorize_query_scope(state, user, &self.id).await?;
-        let query = self.registered(query)?;
+        let query = self.authorize_query(state, user, query).await?;
         let rows = self
             .execute(state, Some(user), query, &args, budget)
             .await?;
@@ -120,8 +123,7 @@ impl Connection {
         query: &Query,
         args: &[Value],
     ) -> ApiResult<Vec<ApiResult<Vec<Value>>>> {
-        Registry::authorize_query_scope(state, user, &self.id).await?;
-        let query = self.registered(query)?;
+        let query = self.authorize_query(state, user, query).await?;
         if !self.query_batch {
             return Err(AppError::NotConfigured(
                 "Плагин не поддерживает пакетные запросы".into(),
@@ -198,7 +200,7 @@ impl Connection {
         Ok(())
     }
 
-    fn registered(&self, query: &Query) -> ApiResult<&Query> {
+    pub(super) fn registered(&self, query: &Query) -> ApiResult<&Query> {
         self.queries
             .iter()
             .find(|q| {
@@ -215,12 +217,12 @@ impl Connection {
         query: &Query,
         args: &Value,
     ) -> ApiResult<Vec<Value>> {
-        let query = self.registered(query)?;
+        let query = match user {
+            Some(user) => self.authorize_query(state, user, query).await?,
+            None => self.registered(query)?,
+        };
         if !query.publish {
             return Err(AppError::NotFound);
-        }
-        if let Some(user) = user {
-            Registry::authorize_query_scope(state, user, &self.id).await?;
         }
         self.execute(state, user, query, args, None).await
     }
@@ -269,23 +271,6 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub async fn visible_connections<'a>(
-        &'a self,
-        state: &AppState,
-        user: &AuthUser,
-        action: &str,
-        include: impl Fn(&Connection) -> bool + 'a,
-    ) -> ApiResult<impl Iterator<Item = &'a Arc<Connection>>> {
-        let scopes = if self.connections.values().any(|c| include(c)) {
-            allowed_scopes(state, user, action).await?
-        } else {
-            Some(Default::default())
-        };
-        Ok(self.connections.values().filter(move |c| {
-            include(c) && scopes.as_ref().is_none_or(|scopes| scopes.contains(&c.id))
-        }))
-    }
-
     pub fn check_revision(&self, requested: u64) -> ApiResult<()> {
         if self.revision != requested {
             return Err(AppError::Conflict("реестр подключений изменился".into()));
@@ -299,7 +284,7 @@ type SystemTopics = Vec<(String, String, u32)>;
 pub struct Registry {
     root: PathBuf,
     pub(crate) pool: PgPool,
-    writer: Mutex<()>,
+    pub(super) writer: Mutex<()>,
     active: RwLock<Arc<Snapshot>>,
     system_topics: std::sync::OnceLock<SystemTopics>,
 }
@@ -555,6 +540,10 @@ impl Registry {
             version: manifest.version,
             directory,
             queries: manifest.queries,
+            permissions: manifest.permissions,
+            ui_permissions: manifest.ui_permissions,
+            command_permissions: manifest.command_permissions,
+            blob_permissions: manifest.blob_permissions,
             services: manifest.services,
             bridge,
             object_store: manifest.object_store,
