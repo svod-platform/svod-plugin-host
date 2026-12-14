@@ -9,16 +9,50 @@ use utoipa::ToSchema;
 
 use crate::settings::Config;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+const MAX_TYPE_DEPTH: usize = 8;
+const MAX_TYPE_NODES: usize = 512;
+const MAX_FIELDS: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scalar {
     String,
     Int,
     Float,
     Boolean,
+    Object(Fields),
+    List(Box<Scalar>),
+    Nullable(Box<Scalar>),
+    Optional(Box<Scalar>),
 }
 
 pub type Fields = BTreeMap<String, Scalar>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    pub connection: String,
+    pub name: String,
+    pub variant: String,
+    pub version: u32,
+    /// Target argument name to local row field name.
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Relation {
+    pub fn matches_target(&self, source: &Query, target: &Query) -> bool {
+        target.name == self.name
+            && target.variant == self.variant
+            && target.version == self.version
+            && target.inputs.len() == self.keys.len()
+            && self.keys.iter().all(|(input, field)| {
+                source
+                    .fields
+                    .get(field)
+                    .is_some_and(|ty| target.inputs.get(input) == Some(ty))
+            })
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -27,13 +61,18 @@ pub struct Query {
     pub variant: String,
     pub version: u32,
     #[serde(default)]
+    #[schema(value_type = BTreeMap<String, Scalar>)]
     pub inputs: Fields,
+    #[schema(value_type = BTreeMap<String, Scalar>)]
     pub fields: Fields,
     #[serde(default)]
     pub publish: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schema(required = false)]
+    pub relations: BTreeMap<String, Relation>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     pub package: String,
@@ -42,9 +81,15 @@ pub(crate) struct Manifest {
     #[serde(default)]
     pub object_store: bool,
     #[serde(default)]
+    pub query_batch: bool,
+    #[serde(default)]
     pub queries: Vec<Query>,
     #[serde(default)]
     pub config: Config,
+    #[serde(default)]
+    pub services: crate::services::Services,
+    #[serde(default)]
+    events: crate::services::Events,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -68,18 +113,103 @@ pub(crate) fn matches(fields: &Fields, data: &Value) -> bool {
     let Some(map) = data.as_object() else {
         return false;
     };
-    map.len() == fields.len()
-        && fields.iter().all(|(k, t)| {
-            map.get(k).is_some_and(|v| match t {
-                Scalar::Boolean => v.is_boolean(),
-                Scalar::String => v.is_string(),
-                Scalar::Int => v.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
-                Scalar::Float => v.is_number(),
-            })
+    map.keys().all(|key| fields.contains_key(key))
+        && fields.iter().all(|(key, ty)| match map.get(key) {
+            Some(value) => ty.matches(value),
+            None => matches!(ty, Scalar::Optional(_)),
         })
 }
 
+impl Scalar {
+    fn matches(&self, value: &Value) -> bool {
+        match self {
+            Self::Boolean => value.is_boolean(),
+            Self::String => value.is_string(),
+            Self::Int => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            Self::Float => value.is_number(),
+            Self::Object(fields) => matches(fields, value),
+            Self::List(item) => value
+                .as_array()
+                .is_some_and(|values| values.iter().all(|value| item.matches(value))),
+            Self::Nullable(inner) => value.is_null() || inner.matches(value),
+            Self::Optional(inner) => inner.matches(value),
+        }
+    }
+
+    fn valid(&self, depth: usize, property: bool, remaining: &mut usize) -> bool {
+        if depth > MAX_TYPE_DEPTH || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match self {
+            Self::Object(fields) => {
+                !fields.is_empty() && valid_fields(fields, depth + 1, remaining)
+            }
+            Self::List(inner) | Self::Nullable(inner) => inner.valid(depth + 1, false, remaining),
+            Self::Optional(inner) => property && inner.valid(depth + 1, false, remaining),
+            _ => true,
+        }
+    }
+}
+
+fn valid_fields(fields: &Fields, depth: usize, remaining: &mut usize) -> bool {
+    fields.len() <= MAX_FIELDS
+        && fields
+            .iter()
+            .all(|(name, ty)| identifier(name) && ty.valid(depth, true, remaining))
+}
+
 impl Query {
+    pub fn validate_rows(&self, rows: &[Value]) -> svod_kernel::error::ApiResult<()> {
+        if !rows.iter().all(|row| matches(&self.fields, row)) {
+            return Err(svod_kernel::error::AppError::BadGateway(
+                "Результат не соответствует контракту плагина".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_catalog(id: &str, queries: &[Self]) -> Result<()> {
+        ensure!(identifier(id), "Недопустимый идентификатор подключения");
+        let mut variants = BTreeSet::new();
+        for q in queries {
+            ensure!(
+                q.version > 0 && identifier(&q.name) && identifier(&q.variant),
+                "Недопустимый идентификатор или версия запроса"
+            );
+            ensure!(
+                variants.insert((&q.name, &q.variant)),
+                "Конфликт вариантов запроса"
+            );
+            let mut remaining = MAX_TYPE_NODES;
+            ensure!(
+                !q.fields.is_empty()
+                    && valid_fields(&q.inputs, 1, &mut remaining)
+                    && valid_fields(&q.fields, 1, &mut remaining),
+                "Недопустимый состав полей"
+            );
+            ensure!(q.relations.len() <= MAX_FIELDS, "Слишком много связей");
+            for (name, relation) in &q.relations {
+                ensure!(
+                    identifier(name)
+                        && name != "_join"
+                        && !q.fields.contains_key(name)
+                        && identifier(&relation.connection)
+                        && identifier(&relation.name)
+                        && identifier(&relation.variant)
+                        && relation.version > 0
+                        && !relation.keys.is_empty()
+                        && relation.keys.len() <= MAX_FIELDS
+                        && relation.keys.iter().all(|(key, local)| {
+                            identifier(key) && q.fields.contains_key(local)
+                        }),
+                    "Недопустимая связь {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_args(&self, args: &Value) -> svod_kernel::error::ApiResult<()> {
         if !matches(&self.inputs, args) {
             return Err(svod_kernel::error::AppError::BadRequest(
@@ -108,26 +238,20 @@ impl Manifest {
             self.protocol == svod_plugin_protocol::PROTOCOL_VERSION,
             "Неподдерживаемая версия протокола"
         );
-        let mut variants = BTreeSet::new();
-        for q in &self.queries {
-            ensure!(
-                q.version > 0 && identifier(&q.name) && identifier(&q.variant),
-                "Недопустимый идентификатор или версия запроса"
-            );
-            ensure!(
-                variants.insert((&q.name, &q.variant)),
-                "Конфликт вариантов запроса"
-            );
-            ensure!(
-                !q.fields.is_empty()
-                    && q.inputs
-                        .keys()
-                        .chain(q.fields.keys())
-                        .all(|s| identifier(s)),
-                "Недопустимый состав полей"
-            );
-        }
-        Ok(())
+        Query::validate_catalog(&self.package, &self.queries)?;
+        self.services.validate()?;
+        self.events.validate()
+    }
+
+    pub(crate) async fn prepare(
+        &mut self,
+        request: &Activation,
+        directory: &Path,
+    ) -> Result<Option<[u8; 32]>> {
+        let schema_hash = self.events.resolve_schemas(directory).await?;
+        self.validate(request)?;
+        self.services.events = std::mem::take(&mut self.events);
+        Ok(schema_hash)
     }
 }
 
@@ -157,6 +281,8 @@ mod tests {
         };
         assert!(!identifier("../bin"));
         assert!(!identifier("__schema"));
+        assert!(m.validate(&req).is_err());
+        m.protocol = svod_plugin_protocol::PROTOCOL_VERSION;
         m.validate(&req)?;
         let first = m
             .queries
@@ -165,6 +291,80 @@ mod tests {
             .clone();
         m.queries.push(first);
         assert!(m.validate(&req).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_fields_distinguish_omission_from_null() -> Result<()> {
+        let query: Query = serde_json::from_value(json!({
+            "name":"lookup","variant":"by_key","version":1,
+            "inputs":{"details":{"object":{"items":{"list":{"nullable":{"object":{
+                "count":"int", "note":{"optional":"string"}, "ready":{"nullable":"boolean"}
+            }}}}}}},
+            "fields":{"result":{"optional":{"nullable":"string"}}}
+        }))?;
+        Query::validate_catalog("test", std::slice::from_ref(&query))?;
+        query.validate_args(&json!({"details":{"items":[null,{"count":1,"ready":null}]}}))?;
+        for item in [
+            json!({"count":1}),
+            json!({"count":1,"ready":true,"note":null}),
+            json!({"count":1,"ready":true,"other":0}),
+            json!({"count":2147483648i64,"ready":false}),
+        ] {
+            assert!(
+                query
+                    .validate_args(&json!({"details":{"items":[item]}}))
+                    .is_err()
+            );
+        }
+        query.validate_rows(&[json!({}), json!({"result":null})])?;
+        assert!(query.validate_rows(&[json!({"result":false})]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_shapes_and_relation_collisions() -> Result<()> {
+        let query: Query = serde_json::from_value(json!({
+            "name":"source","variant":"all","version":1,"fields":{"localKey":"string"},
+            "relations":{"linked":{
+                "connection":"other","name":"target","variant":"lookup","version":1,
+                "keys":{"key":"localKey"}
+            }}
+        }))?;
+        let mut target: Query = serde_json::from_value(json!({
+            "name":"target","variant":"lookup","version":1,"fields":{"label":"string"},
+            "inputs":{"key":"string"}
+        }))?;
+        let check = |q: &Query| Query::validate_catalog("test", std::slice::from_ref(q));
+        check(&query)?;
+        assert!(query.relations["linked"].matches_target(&query, &target));
+        target.inputs.insert("key".into(), Scalar::Int);
+        assert!(!query.relations["linked"].matches_target(&query, &target));
+        for name in ["_join", "localKey", "__private", "bad-name"] {
+            let mut invalid = query.clone();
+            invalid
+                .relations
+                .insert(name.into(), query.relations["linked"].clone());
+            assert!(check(&invalid).is_err());
+        }
+        let mut invalid = query.clone();
+        invalid
+            .relations
+            .get_mut("linked")
+            .ok_or_else(|| anyhow::anyhow!("missing link"))?
+            .keys
+            .insert("key".into(), "missing".into());
+        assert!(check(&invalid).is_err());
+        let deep =
+            (0..MAX_TYPE_DEPTH).fold(Scalar::String, |inner, _| Scalar::List(Box::new(inner)));
+        for ty in [
+            deep,
+            Scalar::List(Box::new(Scalar::Optional(Box::new(Scalar::String)))),
+        ] {
+            let mut invalid = query.clone();
+            invalid.fields.insert("invalid".into(), ty);
+            assert!(check(&invalid).is_err());
+        }
         Ok(())
     }
 

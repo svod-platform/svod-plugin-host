@@ -1,9 +1,14 @@
 mod api;
 mod blobs;
+mod bridge;
+mod dispatch;
+mod events;
 mod manifest;
 mod openapi;
 mod registry;
+mod services;
 mod settings;
+mod storage;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -16,7 +21,7 @@ use svod_kernel::{
 };
 use utoipa::OpenApi;
 
-pub use manifest::{Query, Scalar};
+pub use manifest::{Query, Relation, Scalar};
 pub use registry::{Connection, Registry, Snapshot};
 
 #[async_trait::async_trait]
@@ -36,8 +41,10 @@ pub struct PluginHost {
     root: PathBuf,
 }
 
+pub use blobs::ObjectStoreGateway;
+
 impl PluginHost {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    pub fn core(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 }
@@ -72,7 +79,7 @@ impl Plugin for PluginHost {
                 id: "rbac",
                 version: "0.1",
             }],
-            requires: &["HostStorage", "Session"],
+            requires: &["HostStorage", "Session", "JobQueue", "EventBus"],
             provides: &["QueryRegistry"],
             features: &["plugins", "query-registry"],
         }
@@ -92,9 +99,19 @@ impl Plugin for PluginHost {
         Ok(())
     }
 
+    fn wire(&self, state: &AppState) {
+        dispatch::wire(state);
+        events::wire(state);
+    }
+
+    fn configure(&self, state: &AppState, _: &svod_kernel::domain::settings::Settings) {
+        state.require::<Registry>().configure_events(state);
+    }
+
     fn routes(&self) -> axum::Router<AppState> {
         api::routes()
     }
+
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
         Some(api::Doc::openapi())
     }

@@ -1,31 +1,89 @@
 use svod_kernel::session::COOKIE;
 use utoipa::openapi::{
     Array, Components, Content, HttpMethod, Info, KnownFormat, Object, ObjectBuilder, OpenApi,
-    Paths, Ref, Required, Response, ResponseBuilder, SchemaFormat, SecurityRequirement, Type,
+    Paths, Ref, RefOr, Required, Response, ResponseBuilder, Schema, SchemaFormat,
+    SecurityRequirement, Type,
     path::OperationBuilder,
     request_body::RequestBodyBuilder,
-    schema::AdditionalProperties,
+    schema::{AdditionalProperties, AnyOfBuilder, ArrayBuilder, SchemaType},
     security::{ApiKey, ApiKeyValue, SecurityScheme},
 };
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::{Query, Registry, Scalar, manifest::Fields};
 
-fn object(fields: &Fields) -> Object {
-    let mut row =
-        ObjectBuilder::new().additional_properties(Some(AdditionalProperties::FreeForm(false)));
+impl PartialSchema for Scalar {
+    fn schema() -> RefOr<Schema> {
+        let reference = Ref::from_schema_name(Self::name());
+        let properties: RefOr<Schema> = ObjectBuilder::new()
+            .additional_properties(Some(reference.clone()))
+            .into();
+        let mut schema = AnyOfBuilder::new().item(
+            ObjectBuilder::new()
+                .schema_type(Type::String)
+                .enum_values(Some(["string", "int", "float", "boolean"])),
+        );
+        for (tag, inner) in [
+            ("object", properties),
+            ("list", reference.clone().into()),
+            ("nullable", reference.clone().into()),
+            ("optional", reference.into()),
+        ] {
+            schema = schema.item(
+                ObjectBuilder::new()
+                    .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                    .required(tag)
+                    .property(tag, inner),
+            );
+        }
+        schema.into()
+    }
+}
+
+impl ToSchema for Scalar {}
+
+fn nullable(kind: Type, allows_null: bool) -> SchemaType {
+    if allows_null {
+        [kind, Type::Null].into_iter().collect()
+    } else {
+        kind.into()
+    }
+}
+
+fn object(fields: &Fields, allows_null: bool) -> Object {
+    let mut row = ObjectBuilder::new()
+        .schema_type(nullable(Type::Object, allows_null))
+        .additional_properties(Some(AdditionalProperties::FreeForm(false)));
     for (key, ty) in fields {
-        let field = match ty {
-            Scalar::String => Object::with_type(Type::String),
-            Scalar::Int => ObjectBuilder::new()
-                .schema_type(Type::Integer)
-                .format(Some(SchemaFormat::KnownFormat(KnownFormat::Int32)))
-                .build(),
-            Scalar::Float => Object::with_type(Type::Number),
-            Scalar::Boolean => Object::with_type(Type::Boolean),
-        };
-        row = row.property(key, field).required(key);
+        row = row.property(key, field(ty, false));
+        if !matches!(ty, Scalar::Optional(_)) {
+            row = row.required(key);
+        }
     }
     row.build()
+}
+
+fn field(ty: &Scalar, allows_null: bool) -> RefOr<Schema> {
+    let kind = match ty {
+        Scalar::String => Type::String,
+        Scalar::Int => Type::Integer,
+        Scalar::Float => Type::Number,
+        Scalar::Boolean => Type::Boolean,
+        Scalar::Object(fields) => return object(fields, allows_null).into(),
+        Scalar::List(item) => {
+            return ArrayBuilder::new()
+                .schema_type(nullable(Type::Array, allows_null))
+                .items(field(item, false))
+                .into();
+        }
+        Scalar::Nullable(inner) => return field(inner, true),
+        Scalar::Optional(inner) => return field(inner, allows_null),
+    };
+    let mut schema = ObjectBuilder::new().schema_type(nullable(kind, allows_null));
+    if matches!(ty, Scalar::Int) {
+        schema = schema.format(Some(SchemaFormat::KnownFormat(KnownFormat::Int32)));
+    }
+    schema.into()
 }
 
 pub(crate) fn document(id: &str, version: &str, queries: &[Query]) -> OpenApi {
@@ -41,10 +99,10 @@ pub(crate) fn document(id: &str, version: &str, queries: &[Query]) -> OpenApi {
         let row = format!("{key}.Row");
         components
             .schemas
-            .insert(input.clone(), object(&q.inputs).into());
+            .insert(input.clone(), object(&q.inputs, false).into());
         components
             .schemas
-            .insert(row.clone(), object(&q.fields).into());
+            .insert(row.clone(), object(&q.fields, false).into());
         let request = RequestBodyBuilder::new()
             .required(Some(Required::True))
             .content(
@@ -93,6 +151,36 @@ impl Registry {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_swagger_shapes_preserve_required_and_nullable() -> anyhow::Result<()> {
+        let query: Query = serde_json::from_value(json!({
+            "name":"lookup","variant":"by_key","version":1,"publish":true,
+            "inputs":{"details":{"object":{"items":{"list":{"nullable":"int"}},
+                "note":{"optional":"string"}, "ready":{"nullable":"boolean"}}}},
+            "fields":{"value":{"optional":{"nullable":{"list":"string"}}}}
+        }))?;
+        let doc = serde_json::to_value(document("test", "1.0.0", &[query]))?;
+        let schemas = &doc["components"]["schemas"];
+        let details = &schemas["plugin.test.lookup.by_key.v1.Input"]["properties"]["details"];
+        assert_eq!(details["required"], json!(["items", "ready"]));
+        assert_eq!(details["additionalProperties"], false);
+        assert_eq!(details["properties"]["note"]["type"], "string");
+        assert_eq!(
+            details["properties"]["ready"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(
+            details["properties"]["items"]["items"],
+            json!({
+                "type":["integer","null"], "format":"int32"
+            })
+        );
+        let row = &schemas["plugin.test.lookup.by_key.v1.Row"];
+        assert!(row.get("required").is_none());
+        assert_eq!(row["properties"]["value"]["type"], json!(["array", "null"]));
+        Ok(())
+    }
 
     #[test]
     fn publication_is_explicit_and_component_names_are_scoped() -> anyhow::Result<()> {

@@ -2,7 +2,7 @@ use diesel::{
     OptionalExtension, QueryableByName, sql_query,
     sql_types::{Bool, Jsonb, Nullable, Text, Uuid as SqlUuid},
 };
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use svod_kernel::storage::internal;
@@ -110,6 +110,7 @@ impl Registry {
             pool,
             writer: Mutex::new(()),
             active: Default::default(),
+            system_topics: Default::default(),
         };
         let saved = sql_query(
             "SELECT id, instance, package, enabled, version, settings, digest, rollback
@@ -130,7 +131,17 @@ impl Registry {
                 let (package, digest) = registry
                     .prepare(&request, Some(&row.current.digest))
                     .await?;
-                Self::launch(&row.id, row.instance, request.settings, package, digest).await
+                let conn =
+                    Self::launch(&row.id, row.instance, request.settings, package, digest).await?;
+                if let Some(plan) = &conn.services.storage {
+                    let mut db = registry.pool.get().await.map_err(internal)?;
+                    db.transaction::<_, anyhow::Error, _>(async |db| {
+                        plan.migrate(db, conn.instance).await
+                    })
+                    .await
+                    .map_err(internal)?;
+                }
+                Ok::<_, AppError>(conn)
             }
             .await;
             match restored {
@@ -142,8 +153,75 @@ impl Registry {
                 }
             }
         }
+        Self::prune_dependencies(&mut snapshot);
         registry.publish(snapshot);
         Ok(registry)
+    }
+
+    fn prune_dependencies(snapshot: &mut Snapshot) {
+        // Dependencies may sort after their consumers. Publish only the complete graph.
+        while let Some((id, error)) = snapshot.connections.iter().find_map(|(id, c)| {
+            c.check_dependencies(snapshot)
+                .err()
+                .map(|error| (id.clone(), error))
+        }) {
+            tracing::error!(connection = %id, %error, "Зависимость плагина недоступна");
+            snapshot.connections.remove(&id);
+        }
+    }
+
+    pub(crate) fn configure_events(&self, state: &svod_kernel::AppState) {
+        // configure follows wire for all static modules and may run again on settings changes.
+        if self.system_topics.get().is_some() {
+            return;
+        }
+        let topics = state
+            .require::<dyn svod_kernel::events::EventBus>()
+            .router()
+            .definitions(state)
+            .into_iter()
+            .filter(|d| d.instance.is_none())
+            .map(|d| (d.source, d.topic, d.version))
+            .collect();
+        if self.system_topics.set(topics).is_err() {
+            return;
+        }
+        let mut snapshot = self.snapshot().as_ref().clone();
+        let size = snapshot.connections.len();
+        snapshot
+            .connections
+            .retain(|id, conn| match self.check_topics(&conn.services) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(connection = %id, %error, "Недоступен контракт события");
+                    false
+                }
+            });
+        if size != snapshot.connections.len() {
+            Self::prune_dependencies(&mut snapshot);
+            self.publish(snapshot);
+        }
+    }
+
+    fn check_topics(&self, services: &crate::services::Services) -> ApiResult<()> {
+        if services.events.is_empty() {
+            return Ok(());
+        }
+        let topics = self
+            .system_topics
+            .get()
+            .ok_or_else(|| AppError::NotConfigured("Реестр событий не инициализирован".into()))?;
+        for sub in services.events.subscribes.iter().filter(|s| s.is_static()) {
+            if !topics.iter().any(|(source, topic, version)| {
+                sub.source == *source && sub.topic == *topic && sub.version == *version
+            }) {
+                return Err(AppError::Conflict(format!(
+                    "{} не публикует {} v{}",
+                    sub.source, sub.topic, sub.version
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn prepare(
@@ -289,12 +367,34 @@ impl Registry {
         let instance = saved.as_ref().map_or_else(Uuid::new_v4, |row| row.instance);
         let is_start = matches!(&action, Action::Start);
         let allow_hot_reload = matches!(&action, Action::Put(_));
+        let is_reinstall = matches!(&action, Action::Reinstall);
+        let inactive_release = if !snapshot.connections.contains_key(&id)
+            && matches!(
+                &action,
+                Action::Update(_) | Action::Rollback | Action::Reinstall
+            ) {
+            saved.as_ref().map(|row| {
+                (
+                    Activation {
+                        package: row.package.clone(),
+                        version: row.current.version.clone(),
+                        settings: BTreeMap::new(),
+                    },
+                    row.current.digest.clone(),
+                )
+            })
+        } else {
+            None
+        };
         let exists = saved.is_some();
         let (request, expected, rollback) = match (action, saved) {
             (Action::Put(request), None) => (request, None, None),
             (_, None) => return Err(AppError::NotFound),
             (action, Some(row)) => match action {
                 Action::Delete | Action::Stop => {
+                    let mut next = snapshot.as_ref().clone();
+                    next.connections.remove(&id);
+                    next.validate_change(&id)?;
                     let sql = match action {
                         Action::Delete => "DELETE FROM plugin_host_connections WHERE instance=$1",
                         _ if !enabled => return Ok(snapshot.revision),
@@ -308,7 +408,7 @@ impl Registry {
                     if count != 1 {
                         return Err(changed());
                     }
-                    return Ok(self.publish_connection(&snapshot, id, None));
+                    return Ok(self.publish_connection(next));
                 }
                 Action::Put(request) => {
                     if request.package != row.package || request.version != row.current.version {
@@ -371,6 +471,25 @@ impl Registry {
             },
         };
         let (package, digest) = self.prepare(&request, expected.as_deref()).await?;
+        self.check_topics(&package.manifest.services)?;
+        if let Some((previous, pinned)) = inactive_release
+            && !package.manifest.services.events.publishes.is_empty()
+            && digest != pinned
+        {
+            if is_reinstall {
+                return Err(AppError::Conflict(
+                    "Нельзя проверить версии контрактов событий изменённого пакета".into(),
+                ));
+            }
+            let previous = self
+                .pinned_events(&previous, &pinned)
+                .await
+                .map_err(|error| AppError::Conflict(error.to_string()))?;
+            package
+                .manifest
+                .services
+                .compatible_event_contracts(&previous)?;
+        }
         if (allow_hot_reload || is_start)
             && let Some(conn) = snapshot.connections.get(&id)
             && conn.instance == instance
@@ -385,55 +504,57 @@ impl Registry {
             }
             return Ok(snapshot.revision);
         }
-        let conn = Self::launch(&id, instance, request.settings, package, digest).await?;
+        let conn = Arc::new(Self::launch(&id, instance, request.settings, package, digest).await?);
+        let mut next = snapshot.as_ref().clone();
+        if enabled {
+            if let Some(old) = next.connections.insert(id.clone(), conn.clone()) {
+                conn.compatible_with(&old)?;
+            }
+            next.validate_change(&id)?;
+        }
         let settings =
             serde_json::to_value(conn.settings.public_values().await).map_err(internal)?;
-        let count = if exists {
-            sql_query(
-                "UPDATE plugin_host_connections SET version=$1, settings=$2, digest=$3, enabled=$4, rollback=$5
-                 WHERE instance=$6",
-            )
-            .bind::<Text, _>(&conn.version)
-            .bind::<Jsonb, _>(settings)
-            .bind::<Text, _>(&conn.digest)
-            .bind::<Bool, _>(enabled)
-            .bind::<Nullable<Jsonb>, _>(rollback)
-            .bind::<SqlUuid, _>(instance)
-            .execute(&mut self.pool.get().await.map_err(internal)?)
-            .await
-        } else {
-            sql_query(
-                "INSERT INTO plugin_host_connections (id, instance, package, version, settings, digest)
-                 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind::<Text, _>(&id)
-            .bind::<SqlUuid, _>(instance)
-            .bind::<Text, _>(&conn.package)
-            .bind::<Text, _>(&conn.version)
-            .bind::<Jsonb, _>(settings)
-            .bind::<Text, _>(&conn.digest)
-            .execute(&mut self.pool.get().await.map_err(internal)?)
-            .await
-        }
-        .map_err(internal)?;
-        if count != 1 {
+        let mut db = self.pool.get().await.map_err(internal)?;
+        let changed_row = db.transaction::<_, anyhow::Error, _>(async |db| {
+            let count = if exists {
+                sql_query(
+                    "UPDATE plugin_host_connections SET version=$1, settings=$2, digest=$3, enabled=$4, rollback=$5
+                     WHERE instance=$6",
+                )
+                .bind::<Text, _>(&conn.version)
+                .bind::<Jsonb, _>(settings)
+                .bind::<Text, _>(&conn.digest)
+                .bind::<Bool, _>(enabled)
+                .bind::<Nullable<Jsonb>, _>(rollback)
+                .bind::<SqlUuid, _>(instance)
+                .execute(db)
+                .await?
+            } else {
+                sql_query(
+                    "INSERT INTO plugin_host_connections (id, instance, package, version, settings, digest)
+                     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind::<Text, _>(&id)
+                .bind::<SqlUuid, _>(instance)
+                .bind::<Text, _>(&conn.package)
+                .bind::<Text, _>(&conn.version)
+                .bind::<Jsonb, _>(settings)
+                .bind::<Text, _>(&conn.digest)
+                .execute(db)
+                .await?
+            };
+            if count == 1 && let Some(plan) = &conn.services.storage {
+                plan.migrate(db, instance).await?;
+            }
+            Ok(count == 1)
+        }).await.map_err(internal)?;
+        if !changed_row {
             return Err(changed());
         }
-        Ok(self.publish_connection(&snapshot, id, enabled.then_some(conn)))
+        Ok(self.publish_connection(next))
     }
 
-    fn publish_connection(
-        &self,
-        current: &Snapshot,
-        id: String,
-        conn: Option<super::Connection>,
-    ) -> u64 {
-        let mut next = current.clone();
-        if let Some(conn) = conn {
-            next.connections.insert(id, Arc::new(conn));
-        } else {
-            next.connections.remove(&id);
-        }
+    fn publish_connection(&self, mut next: Snapshot) -> u64 {
         next.revision += 1;
         let revision = next.revision;
         // Requests holding the previous snapshot can finish on the old process.
