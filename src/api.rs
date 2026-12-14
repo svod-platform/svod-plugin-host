@@ -16,7 +16,6 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     session::CurrentUser,
 };
-use svod_plugin_rbac::authorize;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::{
@@ -266,9 +265,8 @@ async fn spec(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    authorize(&state, &user, "queries.execute", &id).await?;
-    let current = state.require::<Registry>().snapshot();
-    let connection = current.connections.get(&id).ok_or(AppError::NotFound)?;
+    let (_, connection) =
+        Registry::authorized_connection(&state, &user, &id, "queries.execute", None).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(&connection.document),
@@ -290,16 +288,11 @@ async fn queries(
 ) -> ApiResult<Json<Discovery>> {
     signed_in(&user)?;
     let current = state.require::<Registry>().snapshot();
-    let mut connections = BTreeMap::new();
-    for (id, connection) in &current.connections {
-        match authorize(&state, &user, "queries.execute", id).await {
-            Ok(()) => {
-                connections.insert(id.clone(), connection.queries.clone());
-            }
-            Err(AppError::Forbidden) => continue,
-            Err(err) => return Err(err),
-        }
-    }
+    let connections = current
+        .visible_connections(&state, &user, "queries.execute", |_| true)
+        .await?
+        .map(|connection| (connection.id.clone(), connection.queries.clone()))
+        .collect();
     Ok(Json(Discovery {
         revision: current.revision,
         connections,

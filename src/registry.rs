@@ -5,6 +5,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use diesel::{
+    QueryResult, QueryableByName, sql_query,
+    sql_types::{Array, Uuid as SqlUuid},
+};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use svod_kernel::{
@@ -13,6 +18,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     storage::PgPool,
 };
+use svod_plugin_rbac::{allowed_scopes, authorize};
 use svod_plugin_sdk::Client;
 use tokio::{
     fs,
@@ -52,7 +58,7 @@ impl Connection {
         query: &Query,
         args: Value,
     ) -> ApiResult<Vec<Value>> {
-        svod_plugin_rbac::authorize(state, user, "queries.execute", &self.id).await?;
+        authorize(state, user, "queries.execute", &self.id).await?;
         let query = self.registered(query)?;
         let rows = self.execute(query, &args).await?;
         if query.publish
@@ -112,6 +118,32 @@ pub struct Snapshot {
     pub connections: BTreeMap<String, Arc<Connection>>,
 }
 
+impl Snapshot {
+    pub async fn visible_connections<'a>(
+        &'a self,
+        state: &AppState,
+        user: &AuthUser,
+        action: &str,
+        include: impl Fn(&Connection) -> bool + 'a,
+    ) -> ApiResult<impl Iterator<Item = &'a Arc<Connection>>> {
+        let scopes = if self.connections.values().any(|c| include(c)) {
+            allowed_scopes(state, user, action).await?
+        } else {
+            Some(Default::default())
+        };
+        Ok(self.connections.values().filter(move |c| {
+            include(c) && scopes.as_ref().is_none_or(|scopes| scopes.contains(&c.id))
+        }))
+    }
+
+    pub fn check_revision(&self, requested: u64) -> ApiResult<()> {
+        if self.revision != requested {
+            return Err(AppError::Conflict("реестр подключений изменился".into()));
+        }
+        Ok(())
+    }
+}
+
 pub struct Registry {
     root: PathBuf,
     pool: PgPool,
@@ -150,6 +182,67 @@ impl Registry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub async fn authorized_connection(
+        state: &AppState,
+        user: &AuthUser,
+        id: &str,
+        action: &str,
+        revision: Option<u64>,
+    ) -> ApiResult<(Arc<Self>, Arc<Connection>)> {
+        authorize(state, user, action, id).await?;
+        let registry = state.require::<Self>();
+        let snapshot = registry.snapshot();
+        if let Some(revision) = revision {
+            snapshot.check_revision(revision)?;
+        }
+        let connection = snapshot.connections.get(id).ok_or(AppError::NotFound)?;
+        Ok((registry, connection.clone()))
+    }
+
+    pub async fn enabled_instances(
+        db: &mut AsyncPgConnection,
+        candidates: &[uuid::Uuid],
+    ) -> QueryResult<Vec<uuid::Uuid>> {
+        Self::select_enabled(db, candidates, false).await
+    }
+
+    /// Keep these instances enabled until the caller's transaction commits.
+    pub async fn lock_enabled_instances(
+        db: &mut AsyncPgConnection,
+        candidates: &[uuid::Uuid],
+    ) -> QueryResult<Vec<uuid::Uuid>> {
+        Self::select_enabled(db, candidates, true).await
+    }
+
+    async fn select_enabled(
+        db: &mut AsyncPgConnection,
+        candidates: &[uuid::Uuid],
+        lock: bool,
+    ) -> QueryResult<Vec<uuid::Uuid>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(QueryableByName)]
+        struct Enabled {
+            #[diesel(sql_type = SqlUuid)]
+            instance: uuid::Uuid,
+        }
+        let query =
+            "SELECT instance FROM plugin_host_connections WHERE enabled AND instance=ANY($1)";
+        let query = if lock {
+            sql_query(query).sql(" FOR SHARE")
+        } else {
+            sql_query(query)
+        };
+        Ok(query
+            .bind::<Array<SqlUuid>, _>(candidates)
+            .load::<Enabled>(db)
+            .await?
+            .into_iter()
+            .map(|row| row.instance)
+            .collect())
     }
 
     fn publish(&self, snapshot: Snapshot) {

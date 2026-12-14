@@ -1758,6 +1758,7 @@ dependencies = [
  "svod-plugin-protocol",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 
