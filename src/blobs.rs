@@ -65,10 +65,7 @@ where
         .filter(|c| c.object_store)
         .cloned()
         .ok_or(AppError::NotFound)?;
-    let _permit = conn
-        .permits
-        .try_acquire()
-        .map_err(|_| AppError::NotConfigured("Подключение занято".into()))?;
+    let _permit = conn.acquire().await?;
     let _applied = conn.settings.ready().await?;
     tokio::time::timeout(TIMEOUT, run(conn.client.object_store(), key))
         .await

@@ -46,11 +46,34 @@ pub struct Connection {
     pub(crate) client: Client,
     pub(crate) digest: String,
     pub(crate) settings: Settings,
-    pub(crate) permits: Semaphore,
+    slots: Slots,
     pub(crate) object_store: bool,
 }
 
+struct Slots {
+    running: Semaphore,
+    waiting: Semaphore,
+}
+
+impl Slots {
+    async fn acquire(&self) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
+        if let Ok(permit) = self.running.try_acquire() {
+            return Ok(permit);
+        }
+        let busy = || AppError::NotConfigured("Подключение занято".into());
+        let _waiting = self.waiting.try_acquire().map_err(|_| busy())?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.running.acquire())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())
+    }
+}
+
 impl Connection {
+    pub(crate) async fn acquire(&self) -> ApiResult<tokio::sync::SemaphorePermit<'_>> {
+        self.slots.acquire().await
+    }
+
     pub async fn call(
         &self,
         state: &AppState,
@@ -89,10 +112,7 @@ impl Connection {
 
     async fn execute(&self, query: &Query, args: &Value) -> ApiResult<Vec<Value>> {
         query.validate_args(args)?;
-        let _permit = self
-            .permits
-            .try_acquire()
-            .map_err(|_| AppError::NotConfigured("Подключение занято".into()))?;
+        let _permit = self.acquire().await?;
         let _applied = self.settings.ready().await?;
         let rows = self
             .client
@@ -346,7 +366,47 @@ impl Registry {
             client,
             settings,
             digest,
-            permits: Semaphore::new(8),
+            slots: Slots {
+                running: Semaphore::new(8),
+                waiting: Semaphore::new(16),
+            },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queue_backpressure_and_cancellation() -> Result<()> {
+        let slots = Slots {
+            running: Semaphore::new(1),
+            waiting: Semaphore::new(1),
+        };
+        let first = slots.acquire().await?;
+        {
+            let queued = slots.acquire();
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                _ = &mut queued => anyhow::bail!("busy slot reused"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(matches!(
+                slots.acquire().await,
+                Err(AppError::NotConfigured(_))
+            ));
+        }
+        let next = slots.acquire();
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => anyhow::bail!("cancelled waiter did not release its place"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        let _permit = next.await?;
+        Ok(())
     }
 }

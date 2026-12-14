@@ -5,7 +5,7 @@ mod openapi;
 mod registry;
 mod settings;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use svod_kernel::{
     AppState,
@@ -32,7 +32,15 @@ pub trait QueryHistory: Send + Sync {
 
 svod_kernel::port!(dyn QueryHistory, "QueryHistory");
 
-pub struct PluginHost;
+pub struct PluginHost {
+    root: PathBuf,
+}
+
+impl PluginHost {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
 
 const MIGRATIONS: &[Migration] = &[
     Migration::new(
@@ -79,8 +87,7 @@ impl Plugin for PluginHost {
         let pool = storage
             .pool()
             .ok_or_else(|| anyhow::anyhow!("PluginHost требует PostgreSQL"))?;
-        let root = std::env::var_os("ASOC_PLUGIN_ROOT").unwrap_or_else(|| "packages".into());
-        let registry = Arc::new(Registry::load(root.into(), pool.clone()).await?);
+        let registry = Arc::new(Registry::load(self.root.clone(), pool.clone()).await?);
         platform.provide(registry);
         Ok(())
     }
