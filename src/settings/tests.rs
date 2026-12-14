@@ -1,0 +1,392 @@
+use diesel_async::{
+    AsyncPgConnection, SimpleAsyncConnection, pooled_connection::AsyncDieselConnectionManager,
+};
+
+use super::*;
+use crate::{
+    MIGRATIONS, Registry,
+    manifest::Activation,
+    registry::{Action, Update},
+};
+
+async fn test_pool() -> Result<PgPool> {
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(std::env::var(
+        "ASOC_TEST_DATABASE_URL",
+    )?);
+    let pool = PgPool::builder(manager).max_size(1).build()?;
+    {
+        let mut db = pool.get().await?;
+        for migration in MIGRATIONS {
+            db.batch_execute(&migration.sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+                .await?;
+        }
+    }
+    Ok(pool)
+}
+
+fn plugin_root() -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os("ASOC_PLUGIN_ROOT").context("set ASOC_PLUGIN_ROOT")?,
+    ))
+}
+
+#[test]
+fn defaults_do_not_replace_explicit_values_or_store_secrets() -> Result<()> {
+    let mut config: Config = serde_json::from_value(json!({
+        "schema":{"type":"object", "properties":{
+            "mode":{"enum":["public","private"]}, "retries":{"type":"integer","maximum":3},
+            "token":{"type":"string"}},
+            "if":{"properties":{"mode":{"const":"private"}}},"then":{"required":["token"]}},
+        "defaults":{"mode":"public","retries":1,"token":""},"secrets":["token"],
+        "ui_form":{"fields":[{"id":"mode","type":"select"},{"id":"token","type":"password",
+            "condition":{"fieldId":"mode","operator":"equals","value":"private"}}]}
+    }))?;
+    let schema = config.compile()?;
+    let input = |value| config.resolve(BTreeMap::from([("retries".into(), value)]));
+    let public = input(json!(0))?;
+    assert_eq!(public, json!({"mode":"public","retries":0}));
+    assert!(schema.is_valid(&public));
+    assert!(!schema.is_valid(&input(json!(null))?));
+    assert!(!schema.is_valid(&input(json!(4))?));
+    assert!(!schema.is_valid(&json!({"mode":"private"})));
+    assert!(
+        config
+            .resolve(BTreeMap::from([("token".into(), json!("bad"))]))
+            .is_err()
+    );
+    let form = config.ui_form.as_mut().context("missing form")?;
+    form["fields"][1]["condition"]["fieldId"] = json!("missing");
+    assert!(config.compile().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+async fn live_settings_survive_reconnect_and_rollback_on_write_failure() -> Result<()> {
+    let root = plugin_root()?;
+    let pool = test_pool().await?;
+    let registry = Registry::load(root.clone(), pool.clone()).await?;
+    let id = "live";
+    registry
+        .transition(id.into(), activate("runtime-info"))
+        .await?;
+    let snapshot = registry.snapshot();
+    let conn = snapshot.connections.get(id).context("inactive process")?;
+    let instance = conn.instance;
+    let initial = runtime(conn).await?;
+    let view = conn.settings.view(&conn.client).await?;
+    let patch = |revision, settings| SettingsPatch {
+        revision,
+        settings,
+        reset: vec![],
+    };
+    let revision = registry
+        .patch(
+            id.into(),
+            patch(
+                view.revision,
+                BTreeMap::from([
+                    ("label".into(), json!("alpha")),
+                    ("compact".into(), json!(true)),
+                ]),
+            ),
+        )
+        .await?;
+    let updated = runtime(conn).await?;
+    assert_eq!(updated["pid"], initial["pid"]);
+    assert_eq!(updated["label"], "alpha");
+    assert!(matches!(
+        registry
+            .patch(id.into(), patch(view.revision, BTreeMap::new()))
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let label = |text| patch(revision, BTreeMap::from([("label".into(), json!(text))]));
+    assert!(matches!(
+        registry.patch(id.into(), label("12345678901234567")).await,
+        Err(AppError::BadRequest(_))
+    ));
+    pool.get().await?.batch_execute("ALTER TABLE pg_temp.plugin_host_connections ADD CONSTRAINT reject_bad CHECK (settings->>'label' <> 'bad')").await?;
+    assert!(matches!(
+        registry.patch(id.into(), label("bad")).await,
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(runtime(conn).await?["label"], "alpha");
+    assert_eq!(conn.settings.view(&conn.client).await?.revision, revision);
+    drop(snapshot);
+    drop(registry);
+    let restarted = Registry::load(root, pool).await?.snapshot();
+    let new = restarted.connections.get(id).context("failed to restore")?;
+    assert_eq!(runtime(new).await?["label"], "alpha");
+    assert_eq!(new.instance, instance);
+    Ok(())
+}
+
+fn fields(label: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("label".into(), json!(label)),
+        ("compact".into(), json!(true)),
+    ])
+}
+
+fn activate(label: &str) -> Action {
+    Action::Put(Activation {
+        package: "runtime_info".into(),
+        version: "0.1.0".into(),
+        settings: fields(label),
+    })
+}
+
+async fn runtime(conn: &Connection) -> Result<Value> {
+    conn.client
+        .query("runtime", "current", 1, &json!({}))
+        .await?
+        .pop()
+        .context("expected a row")
+}
+
+struct PackageTree(PathBuf);
+
+impl PackageTree {
+    async fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("asoc-lifecycle-{}", Uuid::new_v4()));
+        fs::create_dir(&path).await?;
+        let tree = Self(path);
+        tree.copy(&plugin_root()?.join("runtime_info/0.1.0"), "0.1.0")
+            .await?;
+        Ok(tree)
+    }
+
+    async fn copy(&self, from: &std::path::Path, version: &str) -> Result<PathBuf> {
+        let dest = self.0.join("runtime_info").join(version);
+        fs::create_dir_all(&dest).await?;
+        for file in ["manifest.json", "plugin"] {
+            fs::copy(from.join(file), dest.join(file)).await?;
+        }
+        Ok(dest.join("manifest.json"))
+    }
+}
+
+impl Drop for PackageTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers() -> Result<()> {
+    let tree = PackageTree::new().await?;
+    let pool = test_pool().await?;
+    let registry = Registry::load(tree.0.clone(), pool.clone()).await?;
+    let id = "live";
+    let transition = |action| registry.transition(id.into(), action);
+    transition(activate("alpha")).await?;
+    let first = registry.snapshot();
+    let old = first.connections.get(id).context("inactive process")?;
+    let pinned = old.digest.clone();
+    let instance = old.instance;
+
+    transition(activate("beta")).await?;
+    assert_eq!(runtime(old).await?["label"], "beta");
+    transition(Action::Stop).await?;
+    assert!(!registry.snapshot().connections.contains_key(id));
+    assert_eq!(runtime(old).await?["label"], "beta");
+    transition(activate("gamma")).await?;
+    let reloaded = Registry::load(tree.0.clone(), pool.clone()).await?;
+    assert!(!reloaded.snapshot().connections.contains_key(id));
+    let status = serde_json::to_value(reloaded.status().await?)?;
+    assert_eq!(status[0]["state"], "stopped");
+    assert_eq!(status[0]["instance"], json!(instance));
+
+    let transition = |action| reloaded.transition(id.into(), action);
+    transition(Action::Start).await?;
+    let before_restart = reloaded.snapshot();
+    transition(Action::Restart).await?;
+    let restarted = reloaded.snapshot();
+    let new = restarted
+        .connections
+        .get(id)
+        .context("missing restarted process")?;
+    let before = before_restart
+        .connections
+        .get(id)
+        .context("missing started process")?;
+    assert_eq!(new.instance, instance);
+    assert_eq!(runtime(new).await?["label"], "gamma");
+    assert_ne!(runtime(new).await?["pid"], runtime(before).await?["pid"]);
+
+    let manifest = tree.0.join("runtime_info/0.1.0/manifest.json");
+    let mut bytes = fs::read(&manifest).await?;
+    bytes.push(b'\n');
+    fs::write(&manifest, bytes).await?;
+    assert!(matches!(
+        transition(Action::Restart).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        transition(activate("replace")).await,
+        Err(AppError::Conflict(_))
+    ));
+    let failed = Registry::load(tree.0.clone(), pool.clone()).await?;
+    let transition_failed = |action| failed.transition(id.into(), action);
+    assert_eq!(
+        serde_json::to_value(failed.status().await?)?[0]["state"],
+        "failed"
+    );
+    assert!(matches!(
+        transition_failed(activate("replace")).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        transition_failed(Action::Start).await,
+        Err(AppError::Conflict(_))
+    ));
+    transition_failed(Action::Reinstall).await?;
+    let reinstalled = failed.snapshot();
+    let conn = reinstalled
+        .connections
+        .get(id)
+        .context("missing reinstalled process")?;
+    assert_ne!(conn.digest, pinned);
+    assert_eq!(conn.instance, instance);
+    assert_eq!(runtime(conn).await?["label"], "gamma");
+    assert_eq!(runtime(new).await?["label"], "gamma");
+
+    transition_failed(Action::Delete).await?;
+    assert!(failed.status().await?.is_empty());
+    assert!(fs::try_exists(manifest).await?);
+    assert_eq!(
+        serde_json::to_value(failed.installed().await?)?,
+        json!([{"package":"runtime_info","version":"0.1.0"}])
+    );
+    transition_failed(activate("new")).await?;
+    let recreated = failed.snapshot();
+    assert_ne!(
+        recreated
+            .connections
+            .get(id)
+            .context("missing new process")?
+            .instance,
+        instance
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "also requires ASOC_TEST_RUNTIME_INFO_UPGRADE pointing to a provisioned newer runtime_info version directory"]
+async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Result<()> {
+    let tree = PackageTree::new().await?;
+    let upgrade = PathBuf::from(
+        std::env::var_os("ASOC_TEST_RUNTIME_INFO_UPGRADE")
+            .context("set ASOC_TEST_RUNTIME_INFO_UPGRADE")?,
+    );
+    let parsed: Value = serde_json::from_slice(&fs::read(upgrade.join("manifest.json")).await?)?;
+    let version = parsed["version"]
+        .as_str()
+        .context("missing upgrade version")?;
+    assert!(
+        crate::manifest::Activation {
+            package: "runtime_info".into(),
+            version: version.into(),
+            settings: BTreeMap::new()
+        }
+        .valid_path()
+    );
+    tree.copy(&upgrade, version).await?;
+    let pool = test_pool().await?;
+    let registry = Registry::load(tree.0.clone(), pool.clone()).await?;
+    let id = "live";
+    let transition = |action| registry.transition(id.into(), action);
+    transition(activate("alpha")).await?;
+    let first = registry.snapshot();
+    let original = first.connections.get(id).context("missing first process")?;
+    let update = |version: &str| {
+        Action::Update(Update {
+            version: version.into(),
+            settings: Some(fields("beta")),
+        })
+    };
+    assert!(matches!(
+        transition(update("0.1.0+rebuild")).await,
+        Err(AppError::Conflict(_))
+    ));
+    let invalid = Action::Update(Update {
+        version: version.into(),
+        settings: Some(fields("")),
+    });
+    assert!(matches!(
+        transition(invalid).await,
+        Err(AppError::BadRequest(_))
+    ));
+
+    let wrong = tree
+        .copy(&tree.0.join("runtime_info/0.1.0"), "999.0.0")
+        .await?;
+    let mut wrong_manifest: Value = serde_json::from_slice(&fs::read(&wrong).await?)?;
+    wrong_manifest["version"] = json!("999.0.0");
+    fs::write(&wrong, serde_json::to_vec(&wrong_manifest)?).await?;
+    assert!(matches!(
+        transition(update("999.0.0")).await,
+        Err(AppError::BadGateway(_))
+    ));
+    assert_eq!(registry.snapshot().revision, first.revision);
+
+    pool.get().await?.batch_execute(
+        "ALTER TABLE plugin_host_connections ADD CONSTRAINT reject_upgrade CHECK (rollback IS NULL)",
+    ).await?;
+    assert!(matches!(
+        transition(update(version)).await,
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(registry.snapshot().revision, first.revision);
+    assert_eq!(runtime(original).await?["label"], "alpha");
+    pool.get()
+        .await?
+        .batch_execute("ALTER TABLE plugin_host_connections DROP CONSTRAINT reject_upgrade")
+        .await?;
+    transition(update(version)).await?;
+    let upgraded = registry.snapshot();
+    let current = upgraded
+        .connections
+        .get(id)
+        .context("missing upgraded process")?;
+    assert_eq!(current.version, version);
+    assert_eq!(current.instance, original.instance);
+    assert_eq!(runtime(current).await?["label"], "beta");
+    assert_eq!(runtime(original).await?["label"], "alpha");
+    let reloaded = Registry::load(tree.0.clone(), pool).await?;
+    assert_eq!(
+        serde_json::to_value(reloaded.status().await?)?[0]["rollback_version"],
+        "0.1.0"
+    );
+    let transition = |action| reloaded.transition(id.into(), action);
+    let revision = reloaded.snapshot().revision;
+
+    let manifest = tree.0.join("runtime_info/0.1.0/manifest.json");
+    let mut old_manifest = fs::read(&manifest).await?;
+    let original_len = old_manifest.len();
+    old_manifest.push(b'\n');
+    fs::write(&manifest, &old_manifest).await?;
+    assert!(matches!(
+        transition(Action::Rollback).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(reloaded.snapshot().revision, revision);
+    old_manifest.truncate(original_len);
+    fs::write(&manifest, old_manifest).await?;
+    transition(Action::Rollback).await?;
+    let rolled_back = reloaded.snapshot();
+    let previous = rolled_back
+        .connections
+        .get(id)
+        .context("missing rollback process")?;
+    assert_eq!(previous.instance, original.instance);
+    assert_eq!(previous.digest, original.digest);
+    assert_eq!(runtime(previous).await?["label"], "alpha");
+    assert!(matches!(
+        transition(Action::Rollback).await,
+        Err(AppError::Conflict(_))
+    ));
+    Ok(())
+}

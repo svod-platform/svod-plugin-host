@@ -1,0 +1,31 @@
+[package]
+name = "svod-plugin-host"
+version = "0.1.0"
+edition = "2024"
+description = "Управление динамическими плагинами и реестр запросов без интерфейса."
+repository = "https://github.com/svod-platform/svod-plugin-host"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+diesel = { version = "2.4.1", default-features = false, features = ["postgres_backend","uuid","serde_json"] }
+diesel-async = { version = "0.10", features = ["postgres","deadpool"] }
+jsonschema = { version = "0.66", default-features = false }
+uuid = { version = "1", features = ["v4","serde"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
+svod-plugin-rbac = { version = "0.1", path = "../svod-plugin-rbac" }
+svod-plugin-sdk = { version = "0.1", path = "../svod-plugin-sdk" }
+svod-plugin-protocol = { version = "0.1", path = "../svod-plugin-protocol" }
+tokio = { version = "1", features = ["full"] }
+tonic = "0.14"
+tracing = "0.1"
+utoipa = { version = "6", features = ["axum_extras","uuid"] }
