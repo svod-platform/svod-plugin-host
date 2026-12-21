@@ -29,6 +29,7 @@ pub use registry::{Connection, Registry, Snapshot};
 pub trait QueryHistory: Send + Sync {
     async fn observe(
         &self,
+        snapshot: &Snapshot,
         connection: &Connection,
         query: &Query,
         args: &serde_json::Value,

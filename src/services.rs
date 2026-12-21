@@ -185,31 +185,32 @@ fn operation<'a>(
 }
 
 impl Connection {
-    pub async fn authorize_history_dependencies(
-        &self,
-        state: &svod_kernel::AppState,
-        user: &svod_kernel::domain::access::AuthUser,
-    ) -> ApiResult<()> {
+    /// All query dependencies that history readers must be authorized to access.
+    pub fn history_dependencies<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
+    ) -> ApiResult<Vec<(&'a Self, &'a Query)>> {
+        let mut dependencies = Vec::new();
         if self.services.consumes.is_empty() {
-            return Ok(());
+            return Ok(dependencies);
         }
-        let current = state.require::<crate::Registry>().snapshot();
-        let mut checked = BTreeSet::new();
+        let mut checked = BTreeSet::from([self.id.as_str()]);
         let mut pending = vec![self];
         while let Some(connection) = pending.pop() {
             for op in &connection.services.consumes {
-                let dependency = current
+                let dependency = snapshot
                     .connections
                     .get(&op.connection)
-                    .ok_or(AppError::NotFound)?;
+                    .ok_or(AppError::NotFound)?
+                    .as_ref();
                 let target = operation(&dependency.queries, &op.name, &op.variant, op.version)?;
-                dependency.authorize_query(state, user, target).await?;
-                if checked.insert(&op.connection) {
+                dependencies.push((dependency, target));
+                if checked.insert(op.connection.as_str()) {
                     pending.push(dependency);
                 }
             }
         }
-        Ok(())
+        Ok(dependencies)
     }
 
     pub(crate) fn compatible_with(&self, previous: &Self) -> ApiResult<()> {

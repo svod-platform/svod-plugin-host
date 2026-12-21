@@ -102,10 +102,12 @@ impl Connection {
         budget: Option<Budget>,
     ) -> ApiResult<Vec<Value>> {
         let query = self.authorize_query(state, user, query).await?;
+        let observation = self.history_observation(state, query);
         let rows = self
             .execute(state, Some(user), query, &args, budget)
             .await?;
-        self.observe(state, query, &args, &rows).await?;
+        self.observe(state, observation.as_ref(), query, &args, &rows)
+            .await?;
         Ok(rows)
     }
 
@@ -142,6 +144,7 @@ impl Connection {
             .iter()
             .filter_map(|check| check.as_ref().ok().copied())
             .collect();
+        let observation = self.history_observation(state, query);
         let mut replies = if keys.is_empty() {
             Vec::new()
         } else {
@@ -176,7 +179,8 @@ impl Connection {
                         .ok_or_else(|| AppError::BadGateway("Неполный ответ плагина".into()))?
                         .map_err(rpc_error)?;
                     query.validate_rows(&rows)?;
-                    self.observe(state, query, arg, &rows).await?;
+                    self.observe(state, observation.as_ref(), query, arg, &rows)
+                        .await?;
                     Ok(rows)
                 }
                 .await,
@@ -185,17 +189,33 @@ impl Connection {
         Ok(results)
     }
 
+    fn history_observation(
+        &self,
+        state: &AppState,
+        query: &Query,
+    ) -> Option<(Arc<dyn crate::QueryHistory>, Arc<Snapshot>)> {
+        if !query.publish {
+            return None;
+        }
+        let history = state.get::<dyn crate::QueryHistory>()?;
+        let snapshot = state.require::<Registry>().snapshot();
+        let active = snapshot.connections.get(&self.id)?;
+        std::ptr::eq(active.as_ref(), self).then_some((history, snapshot))
+    }
+
     async fn observe(
         &self,
         state: &AppState,
+        observation: Option<&(Arc<dyn crate::QueryHistory>, Arc<Snapshot>)>,
         query: &Query,
         args: &Value,
         rows: &[Value],
     ) -> ApiResult<()> {
-        if query.publish
-            && let Some(history) = state.get::<dyn crate::QueryHistory>()
+        // Callbacks resolve dependencies live; a result may span different access contracts.
+        if let Some((history, snapshot)) = observation
+            && Arc::ptr_eq(snapshot, &state.require::<Registry>().snapshot())
         {
-            history.observe(self, query, args, rows).await?;
+            history.observe(snapshot, self, query, args, rows).await?;
         }
         Ok(())
     }
