@@ -16,11 +16,56 @@ use svod_kernel::{
 };
 use svod_plugin_protocol::{
     MAX_MESSAGE_BYTES,
-    v1::{BlobKey, BlobPut, object_store_client::ObjectStoreClient},
+    v2::{BlobKey, BlobPut, object_store_client::ObjectStoreClient},
 };
 use tonic::{Code, Request, Status, transport::Channel};
 
 use crate::Registry;
+use svod_kernel::{
+    platform::{Platform, Port},
+    plugin::{Plugin, PluginDep, PluginManifest},
+};
+use utoipa::OpenApi;
+
+pub struct ObjectStoreGateway;
+svod_kernel::port!(ObjectStoreGateway, "ObjectStoreGateway");
+
+#[derive(OpenApi)]
+#[openapi(paths(put, get, head, delete))]
+pub(super) struct Doc;
+
+#[async_trait::async_trait]
+impl Plugin for ObjectStoreGateway {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "object-store-gateway",
+            name: "Object Store Gateway",
+            version: env!("CARGO_PKG_VERSION"),
+            kernel: "0.4",
+            deps: &[PluginDep {
+                id: "plugin-host",
+                version: "0.1",
+            }],
+            default_enabled: true,
+            requires: &[Registry::NAME],
+            provides: &[Self::NAME],
+            features: &["object-store"],
+        }
+    }
+
+    async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
+        platform.provide(std::sync::Arc::new(Self));
+        Ok(())
+    }
+
+    fn routes(&self) -> Router<AppState> {
+        routes()
+    }
+
+    fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
+        Some(Doc::openapi())
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = MAX_MESSAGE_BYTES - 2048;
@@ -201,4 +246,36 @@ pub(super) async fn delete(
         return Err(AppError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PluginHost;
+    use svod_kernel::plugin::PluginRegistry;
+
+    #[test]
+    fn only_gateway_publishes_blob_operations() -> anyhow::Result<()> {
+        let path = "/api/v1/plugin-host/connections/{id}/blobs/{key}";
+        let mut registry = PluginRegistry::new([]);
+        registry.register(Box::new(PluginHost::core("packages")));
+        let core = registry.enabled_openapi();
+        assert!(!core.paths.paths.contains_key(path));
+        assert!(core.paths.paths.contains_key("/api/v1/queries"));
+        assert!(
+            core.paths
+                .paths
+                .contains_key("/api/v1/plugin-host/connections/{id}/rollback")
+        );
+        registry.register(Box::new(ObjectStoreGateway));
+        let full = registry.enabled_openapi();
+        let blob = &full.paths.paths[path];
+        assert!(
+            blob.put.is_some()
+                && blob.get.is_some()
+                && blob.head.is_some()
+                && blob.delete.is_some()
+        );
+        Ok(())
+    }
 }

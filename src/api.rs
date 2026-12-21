@@ -16,6 +16,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     session::CurrentUser,
 };
+use svod_plugin_protocol::v2::{Delivery, delivery::Kind};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::{
@@ -28,9 +29,14 @@ use crate::{
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/plugin-host/connections", get(connections))
-        .merge(crate::blobs::routes())
+        .route("/events/definitions", get(event_definitions))
         .route("/plugin-host/packages", get(packages))
         .route("/plugin-host/connections/{id}/start", post(start))
+        .route("/plugin-host/connections/{id}/services", get(services))
+        .route(
+            "/plugin-host/connections/{id}/commands/{name}",
+            post(command),
+        )
         .route("/plugin-host/connections/{id}/stop", post(stop))
         .route("/plugin-host/connections/{id}/restart", post(restart))
         .route("/plugin-host/connections/{id}/reinstall", post(reinstall))
@@ -57,10 +63,9 @@ pub(crate) fn routes() -> Router<AppState> {
 #[openapi(
     paths(
         connections,
-        crate::blobs::put,
-        crate::blobs::get,
-        crate::blobs::head,
-        crate::blobs::delete,
+        event_definitions,
+        services,
+        command,
         activate,
         deactivate,
         start,
@@ -105,6 +110,21 @@ fn admin(user: &AuthUser) -> ApiResult<()> {
     Ok(())
 }
 
+#[utoipa::path(get, path="/api/v1/events/definitions", tag="Events",
+    responses((status=200,body=[svod_kernel::events::EventDefinition]),(status=401),(status=503)))]
+async fn event_definitions(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<svod_kernel::events::EventDefinition>>> {
+    let scopes = svod_plugin_rbac::allowed_scopes(&state, &user, "events.subscribe").await?;
+    let bus = state.require::<dyn svod_kernel::events::EventBus>();
+    let mut definitions = bus.router().definitions(&state);
+    if let Some(scopes) = scopes {
+        definitions.retain(|d| scopes.contains(&d.source));
+    }
+    Ok(Json(definitions))
+}
+
 #[utoipa::path(get, path="/api/v1/plugin-host/connections", operation_id="pluginHostConnections", tag="PluginHost",
     responses((status=200, body=[Status]),(status=401),(status=403)))]
 async fn connections(
@@ -114,6 +134,52 @@ async fn connections(
     admin(&user)?;
     let registry = state.require::<Registry>();
     Ok(Json(registry.status().await?))
+}
+
+#[utoipa::path(get, path="/api/v1/plugin-host/connections/{id}/services", tag="PluginHost",
+    params(("id"=String,Path)), responses((status=200,body=Object),(status=401),(status=403),(status=404)))]
+async fn services(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    admin(&user)?;
+    let snapshot = state.require::<Registry>().snapshot();
+    let conn = snapshot.connections.get(&id).ok_or(AppError::NotFound)?;
+    Ok(Json(
+        serde_json::to_value(&conn.services).map_err(svod_kernel::storage::internal)?,
+    ))
+}
+
+#[utoipa::path(post, path="/api/v1/plugin-host/connections/{id}/commands/{name}", tag="PluginHost",
+    params(("id"=String,Path),("name"=String,Path)), request_body=Object,
+    responses((status=200,body=Object),(status=400),(status=401),(status=403),(status=404),(status=409),(status=502),(status=503)))]
+async fn command(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((id, name)): Path<(String, String)>,
+    Json(payload): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    admin(&user)?;
+    let (_, connection) =
+        Registry::authorized_connection(&state, &user, &id, "queries.execute", None).await?;
+    if !connection.services.commands.contains(&name) {
+        return Err(AppError::NotFound);
+    }
+    let delivery = Delivery {
+        kind: Kind::Command.into(),
+        id: uuid::Uuid::new_v4().to_string(),
+        source: id,
+        name,
+        payload_json: serde_json::to_vec(&payload).map_err(svod_kernel::storage::internal)?,
+        ..Default::default()
+    };
+    let _permit = connection.acquire().await?;
+    let _settings = connection.settings.ready().await?;
+    connection
+        .deliver(&state, delivery, Some(&user))
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(get, path="/api/v1/plugin-host/packages", tag="PluginHost",
@@ -288,11 +354,17 @@ async fn queries(
 ) -> ApiResult<Json<Discovery>> {
     signed_in(&user)?;
     let current = state.require::<Registry>().snapshot();
-    let connections = current
+    let mut connections: BTreeMap<_, _> = current
         .visible_connections(&state, &user, "queries.execute", |_| true)
         .await?
         .map(|connection| (connection.id.clone(), connection.queries.clone()))
         .collect();
+    let visible: std::collections::BTreeSet<_> = connections.keys().cloned().collect();
+    for query in connections.values_mut().flatten() {
+        query
+            .relations
+            .retain(|_, link| visible.contains(&link.connection));
+    }
     Ok(Json(Discovery {
         revision: current.revision,
         connections,

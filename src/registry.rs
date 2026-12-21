@@ -27,8 +27,10 @@ use tokio::{
 
 use crate::{
     Query,
+    bridge::{Bridge, Budget, rpc_error},
     manifest::{self, Activation, Manifest},
     openapi,
+    services::Services,
     settings::{Config, Settings},
 };
 
@@ -44,10 +46,13 @@ pub struct Connection {
     pub queries: Vec<Query>,
     pub(crate) document: utoipa::openapi::OpenApi,
     pub(crate) client: Client,
+    pub(crate) services: Services,
+    pub(crate) bridge: Bridge,
     pub(crate) digest: String,
     pub(crate) settings: Settings,
     slots: Slots,
     pub(crate) object_store: bool,
+    query_batch: bool,
 }
 
 struct Slots {
@@ -81,15 +86,116 @@ impl Connection {
         query: &Query,
         args: Value,
     ) -> ApiResult<Vec<Value>> {
-        authorize(state, user, "queries.execute", &self.id).await?;
+        self.call_with_budget(state, user, query, args, None).await
+    }
+
+    pub(crate) async fn call_with_budget(
+        &self,
+        state: &AppState,
+        user: &AuthUser,
+        query: &Query,
+        args: Value,
+        budget: Option<Budget>,
+    ) -> ApiResult<Vec<Value>> {
+        Registry::authorize_query_scope(state, user, &self.id).await?;
         let query = self.registered(query)?;
-        let rows = self.execute(query, &args).await?;
+        let rows = self
+            .execute(state, Some(user), query, &args, budget)
+            .await?;
+        self.observe(state, query, &args, &rows).await?;
+        Ok(rows)
+    }
+
+    pub const MAX_BATCH_SIZE: usize = svod_plugin_protocol::MAX_QUERY_BATCH_SIZE;
+
+    pub fn supports_query_batch(&self) -> bool {
+        self.query_batch
+    }
+
+    /// Runs one authorized read batch. Argument, row and history failures are per key.
+    pub async fn call_batch(
+        &self,
+        state: &AppState,
+        user: &AuthUser,
+        query: &Query,
+        args: &[Value],
+    ) -> ApiResult<Vec<ApiResult<Vec<Value>>>> {
+        Registry::authorize_query_scope(state, user, &self.id).await?;
+        let query = self.registered(query)?;
+        if !self.query_batch {
+            return Err(AppError::NotConfigured(
+                "Плагин не поддерживает пакетные запросы".into(),
+            ));
+        }
+        if args.len() > Self::MAX_BATCH_SIZE {
+            return Err(AppError::BadRequest(
+                "Превышен размер пакета запросов".into(),
+            ));
+        }
+        let checks: Vec<_> = args
+            .iter()
+            .map(|arg| query.validate_args(arg).map(|()| arg))
+            .collect();
+        let keys: Vec<_> = checks
+            .iter()
+            .filter_map(|check| check.as_ref().ok().copied())
+            .collect();
+        let mut replies = if keys.is_empty() {
+            Vec::new()
+        } else {
+            let _permit = self.acquire().await?;
+            let _applied = self.settings.ready().await?;
+            if self.services.callbacks() {
+                let call = self.begin(state, Some(user), None, Budget::default())?;
+                self.client
+                    .query_batch_scoped(
+                        &query.name,
+                        &query.variant,
+                        query.version,
+                        &keys,
+                        &call.token,
+                    )
+                    .await
+            } else {
+                self.client
+                    .query_batch(&query.name, &query.variant, query.version, &keys)
+                    .await
+            }
+            .map_err(rpc_error)?
+        }
+        .into_iter();
+        let mut results = Vec::with_capacity(args.len());
+        for check in checks {
+            results.push(
+                async {
+                    let arg = check?;
+                    let rows = replies
+                        .next()
+                        .ok_or_else(|| AppError::BadGateway("Неполный ответ плагина".into()))?
+                        .map_err(rpc_error)?;
+                    query.validate_rows(&rows)?;
+                    self.observe(state, query, arg, &rows).await?;
+                    Ok(rows)
+                }
+                .await,
+            );
+        }
+        Ok(results)
+    }
+
+    async fn observe(
+        &self,
+        state: &AppState,
+        query: &Query,
+        args: &Value,
+        rows: &[Value],
+    ) -> ApiResult<()> {
         if query.publish
             && let Some(history) = state.get::<dyn crate::QueryHistory>()
         {
-            history.observe(self, query, &args, &rows).await?;
+            history.observe(self, query, args, rows).await?;
         }
-        Ok(rows)
+        Ok(())
     }
 
     fn registered(&self, query: &Query) -> ApiResult<&Query> {
@@ -102,28 +208,52 @@ impl Connection {
     }
 
     /// For administrator-configured samplers only. Interactive requests must use `call`.
-    pub async fn sample(&self, query: &Query, args: &Value) -> ApiResult<Vec<Value>> {
+    pub async fn sample(
+        &self,
+        state: &AppState,
+        user: Option<&AuthUser>,
+        query: &Query,
+        args: &Value,
+    ) -> ApiResult<Vec<Value>> {
         let query = self.registered(query)?;
         if !query.publish {
             return Err(AppError::NotFound);
         }
-        self.execute(query, args).await
+        if let Some(user) = user {
+            Registry::authorize_query_scope(state, user, &self.id).await?;
+        }
+        self.execute(state, user, query, args, None).await
     }
 
-    async fn execute(&self, query: &Query, args: &Value) -> ApiResult<Vec<Value>> {
+    async fn execute(
+        &self,
+        state: &AppState,
+        user: Option<&AuthUser>,
+        query: &Query,
+        args: &Value,
+        budget: Option<Budget>,
+    ) -> ApiResult<Vec<Value>> {
         query.validate_args(args)?;
         let _permit = self.acquire().await?;
         let _applied = self.settings.ready().await?;
-        let rows = self
-            .client
-            .query(&query.name, &query.variant, query.version, args)
-            .await
-            .map_err(|_| AppError::BadGateway("Плагин не выполнил запрос".into()))?;
-        if !rows.iter().all(|row| manifest::matches(&query.fields, row)) {
-            return Err(AppError::BadGateway(
-                "Результат не соответствует контракту плагина".into(),
-            ));
+        let rows = if self.services.callbacks() {
+            let call = self.begin(state, user, None, budget.unwrap_or_default())?;
+            self.client
+                .query_scoped(
+                    &query.name,
+                    &query.variant,
+                    query.version,
+                    args,
+                    &call.token,
+                )
+                .await
+        } else {
+            self.client
+                .query(&query.name, &query.variant, query.version, args)
+                .await
         }
+        .map_err(rpc_error)?;
+        query.validate_rows(&rows)?;
         Ok(rows)
     }
 
@@ -164,11 +294,14 @@ impl Snapshot {
     }
 }
 
+type SystemTopics = Vec<(String, String, u32)>;
+
 pub struct Registry {
     root: PathBuf,
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     writer: Mutex<()>,
     active: RwLock<Arc<Snapshot>>,
+    system_topics: std::sync::OnceLock<SystemTopics>,
 }
 svod_kernel::port!(Registry, "QueryRegistry");
 
@@ -176,19 +309,27 @@ struct Package {
     manifest: Manifest,
     directory: PathBuf,
     data: Vec<u8>,
+    schema_hash: Option<[u8; 32]>,
     root: PathBuf,
 }
 
 impl Package {
     async fn digest(&self) -> Result<String> {
-        package_digest(&self.directory.join("plugin"), &self.data).await
+        package_digest(&self.directory.join("plugin"), &self.data, self.schema_hash).await
     }
 }
 
-async fn package_digest(binary: &Path, manifest: &[u8]) -> Result<String> {
+pub(crate) async fn package_digest(
+    binary: &Path,
+    manifest: &[u8],
+    schema_hash: Option<[u8; 32]>,
+) -> Result<String> {
     let path = binary.to_owned();
     let mut hash = Sha256::new();
     hash.update(Sha256::digest(manifest));
+    if let Some(schemas) = schema_hash {
+        hash.update(schemas);
+    }
     tokio::task::spawn_blocking(move || {
         std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()))
@@ -197,6 +338,14 @@ async fn package_digest(binary: &Path, manifest: &[u8]) -> Result<String> {
 }
 
 impl Registry {
+    pub async fn authorize_query_scope(
+        state: &AppState,
+        user: &AuthUser,
+        scope: &str,
+    ) -> ApiResult<()> {
+        authorize(state, user, "queries.execute", scope).await
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.active
             .read()
@@ -291,7 +440,7 @@ impl Registry {
         Self::package_at(&root, request).await
     }
 
-    async fn package_at(root: &Path, request: &Activation) -> Result<Package> {
+    async fn package_files(root: &Path, request: &Activation) -> Result<(PathBuf, Vec<u8>)> {
         ensure!(request.valid_path(), "Некорректное имя пакета или версия");
         let directory = root.join(&request.package).join(&request.version);
         ensure!(
@@ -309,13 +458,44 @@ impl Registry {
             fs::metadata(&path).await?.len() <= 256 * 1024,
             "Слишком большой манифест"
         );
-        let data = fs::read(path).await?;
-        let manifest: Manifest = serde_json::from_slice(&data).context("Некорректный манифест")?;
-        manifest.validate(request)?;
+        Ok((directory, fs::read(path).await?))
+    }
+
+    // Only the pinned event contracts matter for an inactive release. Never launch its executable.
+    pub(crate) async fn pinned_events(
+        &self,
+        request: &Activation,
+        pinned: &str,
+    ) -> Result<Services> {
+        #[derive(serde::Deserialize)]
+        struct Contracts {
+            #[serde(default)]
+            events: crate::services::Events,
+        }
+        let root = fs::canonicalize(&self.root).await?;
+        let (directory, data) = Self::package_files(&root, request).await?;
+        let Contracts { mut events } = serde_json::from_slice(&data)?;
+        let schemas = events.resolve_schemas(&directory).await?;
+        ensure!(
+            package_digest(&directory.join("plugin"), &data, schemas).await? == pinned,
+            "Содержимое предыдущего пакета изменилось"
+        );
+        Ok(Services {
+            events,
+            ..Default::default()
+        })
+    }
+
+    async fn package_at(root: &Path, request: &Activation) -> Result<Package> {
+        let (directory, data) = Self::package_files(root, request).await?;
+        let mut manifest: Manifest =
+            serde_json::from_slice(&data).context("Некорректный манифест")?;
+        let schema_hash = manifest.prepare(request, &directory).await?;
         Ok(Package {
             manifest,
             directory,
             data,
+            schema_hash,
             root: root.into(),
         })
     }
@@ -338,14 +518,27 @@ impl Registry {
         let mut settings = Settings::new(manifest.config, secret_dir, input)
             .await
             .map_err(|error| AppError::BadRequest(error.to_string()))?;
-        let client = Client::launch(
-            &binary,
-            &manifest.package,
-            &manifest.version,
-            id,
-            settings.initial(),
-        )
-        .await
+        let bridge = Bridge::default();
+        let client = if manifest.services.callbacks() {
+            Client::launch_with_host(
+                &binary,
+                &manifest.package,
+                &manifest.version,
+                id,
+                settings.initial(),
+                bridge.clone(),
+            )
+            .await
+        } else {
+            Client::launch(
+                &binary,
+                &manifest.package,
+                &manifest.version,
+                id,
+                settings.initial(),
+            )
+            .await
+        }
         .map_err(|_| AppError::BadGateway("Плагин не подтвердил готовность".into()))?;
         if settings.hot_reload() && !client.hot_reload() {
             return Err(AppError::BadGateway(
@@ -353,6 +546,7 @@ impl Registry {
             ));
         }
         settings.check_initial(&client).await?;
+        manifest.services.check_handlers(&client).await?;
         let document = openapi::document(id, &manifest.version, &manifest.queries);
         Ok(Connection {
             id: id.into(),
@@ -361,7 +555,10 @@ impl Registry {
             version: manifest.version,
             directory,
             queries: manifest.queries,
+            services: manifest.services,
+            bridge,
             object_store: manifest.object_store,
+            query_batch: manifest.query_batch,
             document,
             client,
             settings,
@@ -377,6 +574,84 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn package_event_schemas_are_resolved_pinned_and_confined() -> Result<()> {
+        struct TempDirectory(PathBuf);
+
+        impl Drop for TempDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDirectory(
+            std::env::temp_dir()
+                .canonicalize()?
+                .join(uuid::Uuid::new_v4().to_string()),
+        );
+        let request = Activation {
+            package: "analysis".into(),
+            version: "1.0.0".into(),
+            settings: BTreeMap::new(),
+        };
+        let package = root.0.join(&request.package).join(&request.version);
+        fs::create_dir_all(&package).await?;
+        fs::write(package.join("plugin"), b"binary").await?;
+
+        let mut manifest = json!({
+            "package": request.package,
+            "version": request.version,
+            "protocol": svod_plugin_protocol::PROTOCOL_VERSION,
+            "events": {
+                "publishes": [{"type": "analysis.completed", "version": 1, "schema": "event.json"}],
+                "subscribes": [{
+                    "source": "svod.auth", "type": "user.created", "version": 1, "handler": "on_user_created"
+                }]
+            }
+        });
+        let manifest_path = package.join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?).await?;
+        let schema = package.join("event.json");
+        fs::write(&schema, br#"{"type":"object"}"#).await?;
+        let first = Registry::package_at(&root.0, &request).await?;
+        let services = &first.manifest.services;
+        assert!(services.callbacks());
+        assert_eq!(
+            serde_json::to_value(services)?["events"]["publishes"][0]["schema"],
+            json!({"type": "object"}),
+        );
+
+        fs::write(&schema, br#"{"type":"string"}"#).await?;
+        let changed = Registry::package_at(&root.0, &request).await?;
+        assert_ne!(first.digest().await?, changed.digest().await?);
+
+        fs::write(&schema, vec![b' '; 256 * 1024 + 1]).await?;
+        assert!(Registry::package_at(&root.0, &request).await.is_err());
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&schema).await?;
+            let outside = root.0.join("outside.json");
+            fs::write(&outside, b"true").await?;
+            std::os::unix::fs::symlink(outside, &schema)?;
+            assert!(Registry::package_at(&root.0, &request).await.is_err());
+        }
+
+        fs::write(
+            package
+                .parent()
+                .context("missing package parent")?
+                .join("event.json"),
+            b"true",
+        )
+        .await?;
+        manifest["events"]["publishes"][0]["schema"] = json!("../event.json");
+        fs::write(manifest_path, serde_json::to_vec(&manifest)?).await?;
+        assert!(Registry::package_at(&root.0, &request).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn queue_backpressure_and_cancellation() -> Result<()> {

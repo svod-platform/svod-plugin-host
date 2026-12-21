@@ -132,9 +132,168 @@ fn fields(label: &str) -> BTreeMap<String, Value> {
 fn activate(label: &str) -> Action {
     Action::Put(Activation {
         package: "runtime_info".into(),
-        version: "0.1.0".into(),
+        version: "0.2.0".into(),
         settings: fields(label),
     })
+}
+
+#[tokio::test]
+#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+async fn dependency_changes_cannot_break_active_consumers() -> Result<()> {
+    let source = PackageTree::new().await?;
+    let pool = test_pool().await?;
+    let registry = Registry::load(source.0.clone(), pool.clone()).await?;
+    registry
+        .transition("provider".into(), activate("one"))
+        .await?;
+    let provider = registry.snapshot();
+    let mut manifest: Value = serde_json::from_slice(
+        &fs::read(source.0.join("runtime_info/0.2.0/manifest.json")).await?,
+    )?;
+    let path = source.0.join("runtime_info/0.2.0/manifest.json");
+    manifest["services"] = json!({
+        "requires":{"provider":{"package":"runtime_info","version":"^0.2"}},
+        "consumes":[{"connection":"provider","name":"runtime","variant":"by_label","version":2}]
+    });
+    fs::write(&path, serde_json::to_vec(&manifest)?).await?;
+    assert!(matches!(
+        registry
+            .transition("consumer".into(), activate("two"))
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(registry.snapshot().revision, provider.revision);
+    manifest["services"]["consumes"][0]["version"] = json!(1);
+    fs::write(&path, serde_json::to_vec(&manifest)?).await?;
+    registry
+        .transition("consumer".into(), activate("two"))
+        .await?;
+    for action in [Action::Stop, Action::Delete, Action::Reinstall] {
+        assert!(matches!(
+            registry.transition("provider".into(), action).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        runtime(provider.connections.get("provider").context("provider")?).await?["label"],
+        "one"
+    );
+    registry.transition("consumer".into(), Action::Stop).await?;
+    registry.transition("provider".into(), Action::Stop).await?;
+    assert!(matches!(
+        registry.transition("consumer".into(), Action::Start).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(registry.snapshot().connections.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+async fn inactive_package_keeps_pinned_contracts_without_starting_the_old_protocol() -> Result<()> {
+    let tree = PackageTree::new().await?;
+    let registry = Registry::load(tree.0.clone(), test_pool().await?).await?;
+    let request = Activation {
+        package: "runtime_info".into(),
+        version: "0.2.0".into(),
+        settings: BTreeMap::new(),
+    };
+    let folder = tree.0.join("runtime_info/0.2.0");
+    let path = folder.join("manifest.json");
+    let data = serde_json::to_vec(&json!({
+        "package":"runtime_info", "version":"0.2.0", "protocol":1,
+        "services":{"publishes":["changed"]},
+        "events":{"publishes":[{"type":"item.added", "version":1, "schema":{"type":"integer"}}]}
+    }))?;
+    fs::write(&path, &data).await?;
+    let digest = crate::registry::package_digest(&folder.join("plugin"), &data, None).await?;
+    assert!(
+        registry
+            .transition("old".into(), activate("one"))
+            .await
+            .is_err()
+    );
+    let previous = registry.pinned_events(&request, &digest).await?;
+    let mut next = previous.clone();
+    next.events.publishes[0].schema = json!({"type":"string"});
+    assert!(next.compatible_event_contracts(&previous).is_err());
+    fs::write(&path, b"{}").await?;
+    assert!(registry.pinned_events(&request, &digest).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+async fn handlers_and_read_scopes_are_checked_before_side_effects() -> Result<()> {
+    use std::sync::Arc;
+    use svod_kernel::platform::Platform;
+    use svod_plugin_protocol::v2::{SubmitRequest, host_server::Host};
+    use tonic::{Code, Request};
+
+    let tree = PackageTree::new().await?;
+    let registry = Arc::new(Registry::load(tree.0.clone(), test_pool().await?).await?);
+    let path = tree.0.join("runtime_info/0.2.0/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).await?)?;
+    manifest["services"] = json!({"commands":["missing"]});
+    fs::write(&path, serde_json::to_vec(&manifest)?).await?;
+    assert!(matches!(
+        registry.transition("demo".into(), activate("one")).await,
+        Err(AppError::BadGateway(_))
+    ));
+    assert!(registry.status().await?.is_empty());
+
+    manifest["services"] = json!({});
+    fs::write(&path, serde_json::to_vec(&manifest)?).await?;
+    registry.transition("demo".into(), activate("one")).await?;
+    let mut platform = Platform::new();
+    platform.provide(registry.clone());
+    let state = Arc::new(platform);
+    let snapshot = registry.snapshot();
+    let source = snapshot.connections.get("demo").context("missing demo")?;
+    let scope = source.begin(&state, None, None, Default::default())?;
+    let submit = |token: &str| -> Result<_> {
+        let mut req = Request::new(SubmitRequest {
+            name: "record.changed".into(),
+            version: 1,
+            idempotency_key: "test".into(),
+            payload_json: b"invalid json".to_vec(),
+        });
+        req.metadata_mut().insert("x-asoc-call", token.parse()?);
+        Ok(req)
+    };
+    assert_eq!(
+        source
+            .bridge
+            .publish(submit(&scope.token)?)
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(Code::PermissionDenied)
+    );
+
+    // Only a live command reaches payload validation.
+    let command = source.begin(
+        &state,
+        None,
+        Some(svod_plugin_protocol::v2::delivery::Kind::Command),
+        Default::default(),
+    )?;
+    let expired = submit(&command.token)?;
+    assert_eq!(
+        source
+            .bridge
+            .publish(submit(&command.token)?)
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(Code::InvalidArgument)
+    );
+    drop(command);
+    assert_eq!(
+        source.bridge.publish(expired).await.err().map(|e| e.code()),
+        Some(Code::PermissionDenied)
+    );
+    Ok(())
 }
 
 async fn runtime(conn: &Connection) -> Result<Value> {
@@ -152,7 +311,7 @@ impl PackageTree {
         let path = std::env::temp_dir().join(format!("asoc-lifecycle-{}", Uuid::new_v4()));
         fs::create_dir(&path).await?;
         let tree = Self(path);
-        tree.copy(&plugin_root()?.join("runtime_info/0.1.0"), "0.1.0")
+        tree.copy(&plugin_root()?.join("runtime_info/0.2.0"), "0.2.0")
             .await?;
         Ok(tree)
     }
@@ -216,7 +375,7 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     assert_eq!(runtime(new).await?["label"], "gamma");
     assert_ne!(runtime(new).await?["pid"], runtime(before).await?["pid"]);
 
-    let manifest = tree.0.join("runtime_info/0.1.0/manifest.json");
+    let manifest = tree.0.join("runtime_info/0.2.0/manifest.json");
     let mut bytes = fs::read(&manifest).await?;
     bytes.push(b'\n');
     fs::write(&manifest, bytes).await?;
@@ -258,7 +417,7 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     assert!(fs::try_exists(manifest).await?);
     assert_eq!(
         serde_json::to_value(failed.installed().await?)?,
-        json!([{"package":"runtime_info","version":"0.1.0"}])
+        json!([{"package":"runtime_info","version":"0.2.0"}])
     );
     transition_failed(activate("new")).await?;
     let recreated = failed.snapshot();
@@ -308,7 +467,7 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
         })
     };
     assert!(matches!(
-        transition(update("0.1.0+rebuild")).await,
+        transition(update("0.2.0+rebuild")).await,
         Err(AppError::Conflict(_))
     ));
     let invalid = Action::Update(Update {
@@ -321,7 +480,7 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
     ));
 
     let wrong = tree
-        .copy(&tree.0.join("runtime_info/0.1.0"), "999.0.0")
+        .copy(&tree.0.join("runtime_info/0.2.0"), "999.0.0")
         .await?;
     let mut wrong_manifest: Value = serde_json::from_slice(&fs::read(&wrong).await?)?;
     wrong_manifest["version"] = json!("999.0.0");
@@ -358,12 +517,12 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
     let reloaded = Registry::load(tree.0.clone(), pool).await?;
     assert_eq!(
         serde_json::to_value(reloaded.status().await?)?[0]["rollback_version"],
-        "0.1.0"
+        "0.2.0"
     );
     let transition = |action| reloaded.transition(id.into(), action);
     let revision = reloaded.snapshot().revision;
 
-    let manifest = tree.0.join("runtime_info/0.1.0/manifest.json");
+    let manifest = tree.0.join("runtime_info/0.2.0/manifest.json");
     let mut old_manifest = fs::read(&manifest).await?;
     let original_len = old_manifest.len();
     old_manifest.push(b'\n');
