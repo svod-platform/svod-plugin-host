@@ -5,6 +5,7 @@ mod dispatch;
 mod events;
 mod manifest;
 mod openapi;
+mod permissions;
 mod registry;
 mod services;
 mod settings;
@@ -15,7 +16,7 @@ use std::{path::PathBuf, sync::Arc};
 use svod_kernel::{
     AppState,
     migrations::Migration,
-    platform::Platform,
+    platform::{Platform, Port},
     plugin::{Plugin, PluginDep, PluginManifest},
     storage::Storage,
 };
@@ -28,6 +29,7 @@ pub use registry::{Connection, Registry, Snapshot};
 pub trait QueryHistory: Send + Sync {
     async fn observe(
         &self,
+        snapshot: &Snapshot,
         connection: &Connection,
         query: &Query,
         args: &serde_json::Value,
@@ -64,10 +66,29 @@ const MIGRATIONS: &[Migration] = &[
     ADD COLUMN enabled boolean NOT NULL DEFAULT true,
     ADD COLUMN rollback jsonb;",
     ),
+    Migration::new(
+        "003_permission_catalog",
+        "CREATE TABLE plugin_host_permissions (
+            scope text NOT NULL, action text NOT NULL, package text NOT NULL,
+            description text NOT NULL, PRIMARY KEY (scope, action)
+        );",
+    ),
 ];
 
 #[async_trait::async_trait]
 impl Plugin for PluginHost {
+    fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
+        use svod_kernel::plugin::Permission;
+        const ACTIONS: &[Permission] = &[
+            Permission::new("queries.execute", "Запускать запросы подключения"),
+            Permission::new(
+                "commands.execute",
+                "Запускать команды с объявленными разрешениями",
+            ),
+        ];
+        ACTIONS
+    }
+
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "plugin-host",
@@ -80,7 +101,11 @@ impl Plugin for PluginHost {
                 version: "0.1",
             }],
             requires: &["HostStorage", "Session", "JobQueue", "EventBus"],
-            provides: &["QueryRegistry"],
+            provides: &[
+                Registry::NAME,
+                <dyn svod_plugin_rbac::PermissionSource>::NAME,
+                <dyn svod_kernel::plugin::LiveOpenApi>::NAME,
+            ],
             features: &["plugins", "query-registry"],
         }
     }
@@ -95,6 +120,8 @@ impl Plugin for PluginHost {
             .pool()
             .ok_or_else(|| anyhow::anyhow!("PluginHost требует PostgreSQL"))?;
         let registry = Arc::new(Registry::load(self.root.clone(), pool.clone()).await?);
+        platform.provide::<dyn svod_plugin_rbac::PermissionSource>(registry.clone());
+        platform.provide::<dyn svod_kernel::plugin::LiveOpenApi>(registry.clone());
         platform.provide(registry);
         Ok(())
     }

@@ -336,6 +336,13 @@ impl Drop for PackageTree {
 #[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
 async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers() -> Result<()> {
     let tree = PackageTree::new().await?;
+    use svod_plugin_rbac::{PermissionSnapshot, PermissionSource};
+    let manifest = tree.0.join("runtime_info/0.2.0/manifest.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&manifest).await?)?;
+    let key = "integrations.runtime_info.read";
+    raw["permissions"] = json!([{"key":key, "description":"Read runtime"}]);
+    raw["queries"][0]["required_permissions"] = json!([key]);
+    fs::write(&manifest, serde_json::to_vec(&raw)?).await?;
     let pool = test_pool().await?;
     let registry = Registry::load(tree.0.clone(), pool.clone()).await?;
     let id = "live";
@@ -343,6 +350,10 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     transition(activate("alpha")).await?;
     let first = registry.snapshot();
     let old = first.connections.get(id).context("inactive process")?;
+    assert_eq!(first.scopes_for(key), [id.to_owned()].into());
+    let mut external = old.queries.first().context("missing query")?.clone();
+    external.required_permissions.clear();
+    assert_eq!(old.registered(&external)?.required_permissions, [key]);
     let pinned = old.digest.clone();
     let instance = old.instance;
 
@@ -350,6 +361,8 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     assert_eq!(runtime(old).await?["label"], "beta");
     transition(Action::Stop).await?;
     assert!(!registry.snapshot().connections.contains_key(id));
+    assert!(registry.permissions().scopes_for(key).is_empty());
+    assert!(matches!(registry.catalog().await?.as_slice(), [p] if !p.active && p.key == key));
     assert_eq!(runtime(old).await?["label"], "beta");
     transition(activate("gamma")).await?;
     let reloaded = Registry::load(tree.0.clone(), pool.clone()).await?;
@@ -375,7 +388,7 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     assert_eq!(runtime(new).await?["label"], "gamma");
     assert_ne!(runtime(new).await?["pid"], runtime(before).await?["pid"]);
 
-    let manifest = tree.0.join("runtime_info/0.2.0/manifest.json");
+    assert!(matches!(reloaded.catalog().await?.as_slice(), [p] if p.active));
     let mut bytes = fs::read(&manifest).await?;
     bytes.push(b'\n');
     fs::write(&manifest, bytes).await?;
@@ -389,6 +402,7 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     ));
     let failed = Registry::load(tree.0.clone(), pool.clone()).await?;
     let transition_failed = |action| failed.transition(id.into(), action);
+    assert!(matches!(failed.catalog().await?.as_slice(), [p] if !p.active));
     assert_eq!(
         serde_json::to_value(failed.status().await?)?[0]["state"],
         "failed"
@@ -413,6 +427,7 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     assert_eq!(runtime(new).await?["label"], "gamma");
 
     transition_failed(Action::Delete).await?;
+    assert!(matches!(failed.catalog().await?.as_slice(), [p] if !p.active));
     assert!(failed.status().await?.is_empty());
     assert!(fs::try_exists(manifest).await?);
     assert_eq!(

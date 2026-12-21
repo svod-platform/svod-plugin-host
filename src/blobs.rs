@@ -36,6 +36,16 @@ pub(super) struct Doc;
 
 #[async_trait::async_trait]
 impl Plugin for ObjectStoreGateway {
+    fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
+        use svod_kernel::plugin::Permission;
+        const ACTIONS: &[Permission] = &[
+            Permission::new("blobs.read", "Читать файлы и их метаданные"),
+            Permission::new("blobs.write", "Загружать и заменять файлы"),
+            Permission::new("blobs.delete", "Удалять файлы"),
+        ];
+        ACTIONS
+    }
+
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "object-store-gateway",
@@ -110,6 +120,9 @@ where
         .filter(|c| c.object_store)
         .cloned()
         .ok_or(AppError::NotFound)?;
+    if let Some(required) = conn.blob_permissions.get(action) {
+        svod_plugin_rbac::authorize_all(state, user, &id, required).await?;
+    }
     let _permit = conn.acquire().await?;
     let _applied = conn.settings.ready().await?;
     tokio::time::timeout(TIMEOUT, run(conn.client.object_store(), key))

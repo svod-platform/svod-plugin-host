@@ -18,7 +18,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     storage::PgPool,
 };
-use svod_plugin_rbac::{allowed_scopes, authorize};
+use svod_plugin_rbac::{PermissionDefinition, authorize};
 use svod_plugin_sdk::Client;
 use tokio::{
     fs,
@@ -44,6 +44,10 @@ pub struct Connection {
     pub version: String,
     pub directory: PathBuf,
     pub queries: Vec<Query>,
+    pub permissions: Vec<PermissionDefinition>,
+    pub ui_permissions: Vec<String>,
+    pub(crate) command_permissions: BTreeMap<String, Vec<String>>,
+    pub(crate) blob_permissions: BTreeMap<String, Vec<String>>,
     pub(crate) document: utoipa::openapi::OpenApi,
     pub(crate) client: Client,
     pub(crate) services: Services,
@@ -97,12 +101,13 @@ impl Connection {
         args: Value,
         budget: Option<Budget>,
     ) -> ApiResult<Vec<Value>> {
-        Registry::authorize_query_scope(state, user, &self.id).await?;
-        let query = self.registered(query)?;
+        let query = self.authorize_query(state, user, query).await?;
+        let observation = self.history_observation(state, query);
         let rows = self
             .execute(state, Some(user), query, &args, budget)
             .await?;
-        self.observe(state, query, &args, &rows).await?;
+        self.observe(state, observation.as_ref(), query, &args, &rows)
+            .await?;
         Ok(rows)
     }
 
@@ -120,8 +125,7 @@ impl Connection {
         query: &Query,
         args: &[Value],
     ) -> ApiResult<Vec<ApiResult<Vec<Value>>>> {
-        Registry::authorize_query_scope(state, user, &self.id).await?;
-        let query = self.registered(query)?;
+        let query = self.authorize_query(state, user, query).await?;
         if !self.query_batch {
             return Err(AppError::NotConfigured(
                 "Плагин не поддерживает пакетные запросы".into(),
@@ -140,6 +144,7 @@ impl Connection {
             .iter()
             .filter_map(|check| check.as_ref().ok().copied())
             .collect();
+        let observation = self.history_observation(state, query);
         let mut replies = if keys.is_empty() {
             Vec::new()
         } else {
@@ -174,7 +179,8 @@ impl Connection {
                         .ok_or_else(|| AppError::BadGateway("Неполный ответ плагина".into()))?
                         .map_err(rpc_error)?;
                     query.validate_rows(&rows)?;
-                    self.observe(state, query, arg, &rows).await?;
+                    self.observe(state, observation.as_ref(), query, arg, &rows)
+                        .await?;
                     Ok(rows)
                 }
                 .await,
@@ -183,22 +189,38 @@ impl Connection {
         Ok(results)
     }
 
+    fn history_observation(
+        &self,
+        state: &AppState,
+        query: &Query,
+    ) -> Option<(Arc<dyn crate::QueryHistory>, Arc<Snapshot>)> {
+        if !query.publish {
+            return None;
+        }
+        let history = state.get::<dyn crate::QueryHistory>()?;
+        let snapshot = state.require::<Registry>().snapshot();
+        let active = snapshot.connections.get(&self.id)?;
+        std::ptr::eq(active.as_ref(), self).then_some((history, snapshot))
+    }
+
     async fn observe(
         &self,
         state: &AppState,
+        observation: Option<&(Arc<dyn crate::QueryHistory>, Arc<Snapshot>)>,
         query: &Query,
         args: &Value,
         rows: &[Value],
     ) -> ApiResult<()> {
-        if query.publish
-            && let Some(history) = state.get::<dyn crate::QueryHistory>()
+        // Callbacks resolve dependencies live; a result may span different access contracts.
+        if let Some((history, snapshot)) = observation
+            && Arc::ptr_eq(snapshot, &state.require::<Registry>().snapshot())
         {
-            history.observe(self, query, args, rows).await?;
+            history.observe(snapshot, self, query, args, rows).await?;
         }
         Ok(())
     }
 
-    fn registered(&self, query: &Query) -> ApiResult<&Query> {
+    pub(super) fn registered(&self, query: &Query) -> ApiResult<&Query> {
         self.queries
             .iter()
             .find(|q| {
@@ -215,12 +237,12 @@ impl Connection {
         query: &Query,
         args: &Value,
     ) -> ApiResult<Vec<Value>> {
-        let query = self.registered(query)?;
+        let query = match user {
+            Some(user) => self.authorize_query(state, user, query).await?,
+            None => self.registered(query)?,
+        };
         if !query.publish {
             return Err(AppError::NotFound);
-        }
-        if let Some(user) = user {
-            Registry::authorize_query_scope(state, user, &self.id).await?;
         }
         self.execute(state, user, query, args, None).await
     }
@@ -269,23 +291,6 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub async fn visible_connections<'a>(
-        &'a self,
-        state: &AppState,
-        user: &AuthUser,
-        action: &str,
-        include: impl Fn(&Connection) -> bool + 'a,
-    ) -> ApiResult<impl Iterator<Item = &'a Arc<Connection>>> {
-        let scopes = if self.connections.values().any(|c| include(c)) {
-            allowed_scopes(state, user, action).await?
-        } else {
-            Some(Default::default())
-        };
-        Ok(self.connections.values().filter(move |c| {
-            include(c) && scopes.as_ref().is_none_or(|scopes| scopes.contains(&c.id))
-        }))
-    }
-
     pub fn check_revision(&self, requested: u64) -> ApiResult<()> {
         if self.revision != requested {
             return Err(AppError::Conflict("реестр подключений изменился".into()));
@@ -299,7 +304,7 @@ type SystemTopics = Vec<(String, String, u32)>;
 pub struct Registry {
     root: PathBuf,
     pub(crate) pool: PgPool,
-    writer: Mutex<()>,
+    pub(super) writer: Mutex<()>,
     active: RwLock<Arc<Snapshot>>,
     system_topics: std::sync::OnceLock<SystemTopics>,
 }
@@ -555,6 +560,10 @@ impl Registry {
             version: manifest.version,
             directory,
             queries: manifest.queries,
+            permissions: manifest.permissions,
+            ui_permissions: manifest.ui_permissions,
+            command_permissions: manifest.command_permissions,
+            blob_permissions: manifest.blob_permissions,
             services: manifest.services,
             bridge,
             object_store: manifest.object_store,
