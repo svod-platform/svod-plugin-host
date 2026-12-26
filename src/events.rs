@@ -4,9 +4,9 @@ use anyhow::{Context, ensure};
 use svod_kernel::{
     AppState,
     error::{ApiResult, AppError},
-    events::{EventBus, EventDefinition, EventModule, EventTarget, Publication},
+    events::{EventBus, EventDefinition, EventModule, EventOrigin, EventTarget, Publication},
 };
-use svod_plugin_protocol::v2::{Delivery, delivery::Kind};
+use svod_plugin_protocol::v3::{Delivery, delivery::Kind};
 use uuid::Uuid;
 
 use crate::{Connection, Registry, Snapshot, dispatch};
@@ -53,6 +53,18 @@ fn check_source(snapshot: &Snapshot, event: &Publication) -> ApiResult<()> {
 impl EventModule for PluginEvents {
     fn name(&self) -> &'static str {
         "plugin-host"
+    }
+
+    fn has_origin(&self, state: &AppState, origin: &EventOrigin) -> bool {
+        state
+            .require::<Registry>()
+            .snapshot()
+            .connections
+            .get(&origin.source)
+            .is_some_and(|conn| {
+                Some(conn.instance) == origin.instance
+                    && conn.services.publishes_event(&origin.topic, origin.version)
+            })
     }
 
     fn definitions(&self, state: &AppState) -> Vec<EventDefinition> {
@@ -109,7 +121,7 @@ impl EventModule for PluginEvents {
                 .len()
                 > svod_plugin_protocol::MAX_MESSAGE_BYTES - 512
         {
-            return Err(AppError::BadRequest("Событие превышает лимит gRPC".into()));
+            return Err(AppError::BadRequest("Event exceeds gRPC limit".into()));
         }
         Ok(targets)
     }
@@ -129,8 +141,6 @@ impl EventModule for PluginEvents {
             .filter(|c| Some(c.instance) == target.instance)
             .cloned()
             .context("event recipient unavailable")?;
-        let _slot = conn.acquire().await?;
-        let _settings = conn.settings.ready().await?;
         let instances = [conn.instance, event.instance.unwrap_or(conn.instance)];
         let enabled = dispatch::enabled(&registry, &instances).await?;
         ensure!(

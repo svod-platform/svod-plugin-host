@@ -25,12 +25,12 @@ fn valid_key(key: &str) -> bool {
 pub(super) fn validate_required(required: &[String]) -> Result<()> {
     ensure!(
         required.len() <= MAX_REQUIRED,
-        "Слишком много обязательных разрешений"
+        "Too many required permissions"
     );
     let mut keys = BTreeSet::new();
     for key in required {
-        ensure!(valid_key(key), "Недопустимый ключ разрешения: {key}");
-        ensure!(keys.insert(key), "Повторяющийся ключ разрешения: {key}");
+        ensure!(valid_key(key), "Invalid permission key: {key}");
+        ensure!(keys.insert(key), "Duplicate permission key: {key}");
     }
     Ok(())
 }
@@ -39,7 +39,7 @@ impl Manifest {
     pub(super) fn validate_permissions(&self) -> Result<()> {
         ensure!(
             self.permissions.len() <= MAX_PERMISSIONS,
-            "Слишком много разрешений"
+            "Too many permissions"
         );
         let mut keys = BTreeSet::new();
         for permission in &self.permissions {
@@ -50,7 +50,7 @@ impl Manifest {
                         .strip_prefix("integrations.")
                         .and_then(|name| name.strip_prefix(self.package.as_str()))
                         .is_some_and(|suffix| suffix.starts_with('.')),
-                "Ключ разрешения не соответствует пакету: {key}"
+                "Permission key does not match package: {key}"
             );
             let description = &permission.description;
             ensure!(
@@ -58,16 +58,13 @@ impl Manifest {
                     && description.len() <= MAX_DESCRIPTION_BYTES
                     && description.trim() == description.as_str()
                     && !description.chars().any(char::is_control),
-                "Недопустимое описание разрешения: {key}"
+                "Invalid permission description: {key}"
             );
-            ensure!(keys.insert(key), "Повторяющийся ключ разрешения: {key}");
+            ensure!(keys.insert(key), "Duplicate permission key: {key}");
         }
         let declared = |required: &[String]| -> Result<()> {
             for key in required {
-                ensure!(
-                    keys.contains(key.as_str()),
-                    "Необъявленное разрешение: {key}"
-                );
+                ensure!(keys.contains(key.as_str()), "Undeclared permission: {key}");
             }
             Ok(())
         };
@@ -79,18 +76,18 @@ impl Manifest {
         for (command, required) in &self.command_permissions {
             ensure!(
                 self.services.commands.contains(command),
-                "Неизвестная команда: {command}"
+                "Unknown command: {command}"
             );
             ensure!(
                 !required.is_empty(),
-                "Не указаны разрешения команды: {command}"
+                "Command permissions not specified: {command}"
             );
             validate_required(required)?;
             declared(required)?;
         }
         ensure!(
             self.object_store || self.blob_permissions.is_empty(),
-            "Для разрешений на работу с объектами требуется object_store"
+            "object_store is required for object-related permissions"
         );
         for (operation, required) in &self.blob_permissions {
             ensure!(
@@ -98,11 +95,11 @@ impl Manifest {
                     operation.as_str(),
                     "blobs.read" | "blobs.write" | "blobs.delete"
                 ),
-                "Неизвестная операция с объектами: {operation}"
+                "Unknown object operation: {operation}"
             );
             ensure!(
                 !required.is_empty(),
-                "Не указаны разрешения операции: {operation}"
+                "Operation permissions not specified: {operation}"
             );
             validate_required(required)?;
             declared(required)?;
@@ -165,7 +162,9 @@ mod tests {
             "package": "stats", "version": "1.0.0",
             "protocol": svod_plugin_protocol::PROTOCOL_VERSION,
             "object_store": true,
-            "services": {"commands": ["refresh"]},
+            "services": {"commands": ["refresh"], "command_contracts": {"refresh": {
+                "version": 1, "input": {"type":"object"}, "output": {"type":"object"}
+            }}},
             "queries": [{"name": "rows", "variant": "all", "version": 1,
                 "fields": {"count": "int"}, "required_permissions": [READ, WRITE]}],
             "permissions": [
@@ -227,7 +226,7 @@ mod tests {
             "integrations.stats..read",
             "integrations.stats.rows.*",
             "integrations.stats.rows.",
-            "integrations.stats.просьба",
+            "integrations.stats.résumé",
             WRITE,
             &too_long,
         ] {

@@ -77,7 +77,7 @@ impl Connection {
             .get(&self.id)
             .is_some_and(|active| std::ptr::eq(active.as_ref(), self))
         {
-            return Err(AppError::Conflict("Подключение изменилось".into()));
+            return Err(AppError::Conflict("Connection changed".into()));
         }
         Ok(contract)
     }
