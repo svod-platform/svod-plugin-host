@@ -1,5 +1,3 @@
-use std::{future::Future, time::Duration};
-
 use axum::{
     Router,
     body::Bytes,
@@ -16,7 +14,7 @@ use svod_kernel::{
 };
 use svod_plugin_protocol::{
     MAX_MESSAGE_BYTES,
-    v2::{BlobKey, BlobPut, object_store_client::ObjectStoreClient},
+    v3::{BlobKey, BlobPut, object_store_client::ObjectStoreClient},
 };
 use tonic::{Code, Request, Status, transport::Channel};
 
@@ -25,7 +23,10 @@ use svod_kernel::{
     platform::{Platform, Port},
     plugin::{Plugin, PluginDep, PluginManifest},
 };
-use utoipa::OpenApi;
+use utoipa::{
+    OpenApi, PartialSchema, ToSchema,
+    openapi::{KnownFormat, ObjectBuilder, RefOr, Schema, SchemaFormat, Type},
+};
 
 pub struct ObjectStoreGateway;
 svod_kernel::port!(ObjectStoreGateway, "ObjectStoreGateway");
@@ -39,9 +40,9 @@ impl Plugin for ObjectStoreGateway {
     fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
         use svod_kernel::plugin::Permission;
         const ACTIONS: &[Permission] = &[
-            Permission::new("blobs.read", "Читать файлы и их метаданные"),
-            Permission::new("blobs.write", "Загружать и заменять файлы"),
-            Permission::new("blobs.delete", "Удалять файлы"),
+            Permission::new("blobs.read", "Read files and their metadata"),
+            Permission::new("blobs.write", "Upload and replace files"),
+            Permission::new("blobs.delete", "Delete files"),
         ];
         ACTIONS
     }
@@ -77,8 +78,20 @@ impl Plugin for ObjectStoreGateway {
     }
 }
 
-const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = MAX_MESSAGE_BYTES - 2048;
+
+pub(crate) struct BlobBytes;
+
+impl PartialSchema for BlobBytes {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)))
+            .into()
+    }
+}
+
+impl ToSchema for BlobBytes {}
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -87,12 +100,6 @@ pub(super) fn routes() -> Router<AppState> {
             routing::get(get).head(head).put(put).delete(delete),
         )
         .layer(DefaultBodyLimit::max(MAX_BYTES))
-}
-
-fn request<T>(value: T) -> Request<T> {
-    let mut request = Request::new(value);
-    request.set_timeout(TIMEOUT);
-    request
 }
 
 async fn call<T, F>(
@@ -110,7 +117,7 @@ where
         || key.contains(['\\', '\0'])
         || key.split('/').any(|s| matches!(s, "" | "." | ".."))
     {
-        return Err(AppError::BadRequest("Недопустимый ключ объекта".into()));
+        return Err(AppError::BadRequest("Invalid object key".into()));
     }
     let conn = state
         .require::<Registry>()
@@ -121,24 +128,32 @@ where
         .cloned()
         .ok_or(AppError::NotFound)?;
     if let Some(required) = conn.blob_permissions.get(action) {
+        if required.iter().any(|key| {
+            !conn
+                .permissions
+                .iter()
+                .any(|permission| permission.key == *key)
+        }) {
+            return Err(AppError::Forbidden);
+        }
         svod_plugin_rbac::authorize_all(state, user, &id, required).await?;
     }
-    let _permit = conn.acquire().await?;
-    let _applied = conn.settings.ready().await?;
-    tokio::time::timeout(TIMEOUT, run(conn.client.object_store(), key))
-        .await
-        .map_err(|_| AppError::BadGateway("Хранилище не ответило вовремя".into()))?
-        .map(tonic::Response::into_inner)
-        .map_err(|status| match status.code() {
-            Code::NotFound => AppError::NotFound,
-            Code::InvalidArgument => {
-                AppError::BadRequest("Некорректный ключ или содержимое".into())
-            }
-            Code::ResourceExhausted | Code::OutOfRange => {
-                AppError::BadRequest("Объект превышает лимит gRPC".into())
-            }
-            _ => AppError::BadGateway("Хранилище не выполнило операцию".into()),
-        })
+    conn.limited(state, Some(user), async {
+        run(conn.client.object_store(), key)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| match status.code() {
+                Code::ResourceExhausted => match svod_plugin_sdk::retry_after(&status) {
+                    Some(wait) => AppError::UpstreamRateLimited(wait),
+                    None => AppError::BadRequest("Object exceeds gRPC limit".into()),
+                },
+                Code::NotFound => AppError::NotFound,
+                Code::InvalidArgument => AppError::BadRequest("Invalid key or content".into()),
+                Code::OutOfRange => AppError::BadRequest("Object exceeds gRPC limit".into()),
+                _ => AppError::BadGateway("Storage did not perform the operation".into()),
+            })
+    })
+    .await
 }
 
 fn metadata(content_type: &str, size: u64) -> ApiResult<HeaderMap> {
@@ -146,7 +161,7 @@ fn metadata(content_type: &str, size: u64) -> ApiResult<HeaderMap> {
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(content_type)
-            .map_err(|_| AppError::BadGateway("Недопустимый тип объекта".into()))?,
+            .map_err(|_| AppError::BadGateway("Invalid object type".into()))?,
     );
     headers.insert(header::CONTENT_LENGTH, size.into());
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -162,8 +177,12 @@ fn metadata(content_type: &str, size: u64) -> ApiResult<HeaderMap> {
 }
 
 #[utoipa::path(put,path="/api/v1/plugin-host/connections/{id}/blobs/{key}",tag="ObjectStore",
-    params(("id"=String,Path),("key"=String,Path)), request_body(content=Vec<u8>,content_type="application/octet-stream"),
-    responses((status=204,description="Объект записан"),(status=400),(status=401),(status=403),(status=404),(status=413),(status=502),(status=503)))]
+    params(("id"=String,Path),("key"=String,Path,description="Object key; may contain /")),
+    request_body(content=inline(BlobBytes),content_type="application/octet-stream",
+        description="Object bytes. Content-Type is preserved; defaults to application/octet-stream."),
+    responses((status=204,description="Object written"),(status=400),(status=401),(status=403),(status=404),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=413,body=String,content_type="text/plain"),(status=500),(status=502),(status=503)))]
 pub(super) async fn put(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -176,7 +195,7 @@ pub(super) async fn put(
             .to_str()
             .ok()
             .filter(|v| !v.is_empty() && v.len() <= 255)
-            .ok_or_else(|| AppError::BadRequest("Некорректный Content-Type".into()))?,
+            .ok_or_else(|| AppError::BadRequest("Invalid Content-Type".into()))?,
         None => "application/octet-stream",
     };
     call(
@@ -186,7 +205,7 @@ pub(super) async fn put(
         "blobs.write",
         |mut store, key| async move {
             store
-                .put(request(BlobPut {
+                .put(Request::new(BlobPut {
                     key,
                     content_type: content_type.into(),
                     data: body.into(),
@@ -199,8 +218,11 @@ pub(super) async fn put(
 }
 
 #[utoipa::path(get,path="/api/v1/plugin-host/connections/{id}/blobs/{key}",tag="ObjectStore",
-    params(("id"=String,Path),("key"=String,Path)),
-    responses((status=200,description="Содержимое объекта",body=Vec<u8>,content_type="application/octet-stream"),(status=400),(status=401),(status=403),(status=404),(status=502),(status=503)))]
+    params(("id"=String,Path),("key"=String,Path,description="Object key; may contain /")),
+    responses((status=200,description="Object contents",body=inline(BlobBytes),content_type="*/*",
+        headers(("Content-Type"=String),("Content-Length"=u64))),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=400),(status=401),(status=403),(status=404),(status=500),(status=502),(status=503)))]
 pub(super) async fn get(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -211,7 +233,7 @@ pub(super) async fn get(
         &user,
         path,
         "blobs.read",
-        |mut store, key| async move { store.get(request(BlobKey { key })).await },
+        |mut store, key| async move { store.get(Request::new(BlobKey { key })).await },
     )
     .await?;
     let headers = metadata(&data.content_type, data.data.len() as u64)?;
@@ -221,8 +243,11 @@ pub(super) async fn get(
 }
 
 #[utoipa::path(head,path="/api/v1/plugin-host/connections/{id}/blobs/{key}",tag="ObjectStore",
-    params(("id"=String,Path),("key"=String,Path)),
-    responses((status=200,description="Размер и тип объекта"),(status=400),(status=401),(status=403),(status=404),(status=502),(status=503)))]
+    params(("id"=String,Path),("key"=String,Path,description="Object key; may contain /")),
+    responses((status=200,description="Object size and type, without the body",
+        headers(("Content-Type"=String),("Content-Length"=u64))),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=400),(status=401),(status=403),(status=404),(status=500),(status=502),(status=503)))]
 pub(super) async fn head(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -233,15 +258,17 @@ pub(super) async fn head(
         &user,
         path,
         "blobs.read",
-        |mut store, key| async move { store.head(request(BlobKey { key })).await },
+        |mut store, key| async move { store.head(Request::new(BlobKey { key })).await },
     )
     .await?;
     metadata(&info.content_type, info.size)
 }
 
 #[utoipa::path(delete,path="/api/v1/plugin-host/connections/{id}/blobs/{key}",tag="ObjectStore",
-    params(("id"=String,Path),("key"=String,Path)),
-    responses((status=204,description="Объект удалён"),(status=400),(status=401),(status=403),(status=404),(status=502),(status=503)))]
+    params(("id"=String,Path),("key"=String,Path,description="Object key; may contain /")),
+    responses((status=204,description="Object deleted"),(status=400),(status=401),(status=403),(status=404),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=500),(status=502),(status=503)))]
 pub(super) async fn delete(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -252,7 +279,7 @@ pub(super) async fn delete(
         &user,
         path,
         "blobs.delete",
-        |mut store, key| async move { store.delete(request(BlobKey { key })).await },
+        |mut store, key| async move { store.delete(Request::new(BlobKey { key })).await },
     )
     .await?;
     if !result.deleted {

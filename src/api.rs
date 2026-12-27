@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::header,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde::Serialize;
@@ -16,11 +16,11 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     session::CurrentUser,
 };
-use svod_plugin_protocol::v2::{Delivery, delivery::Kind};
+use svod_plugin_protocol::v3::{Delivery, delivery::Kind};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::{
-    Query, Registry,
+    Query, Registry, Scalar,
     manifest::Activation,
     registry::{Action, InstalledPackage, Status, Update},
     settings::{Config, SettingsPatch, SettingsView},
@@ -79,7 +79,8 @@ pub(crate) fn routes() -> Router<AppState> {
         settings,
         update_settings,
         spec,
-        queries
+        queries,
+        execute
     ),
     components(schemas(
         Activation,
@@ -87,7 +88,9 @@ pub(crate) fn routes() -> Router<AppState> {
         Update,
         InstalledPackage,
         Discovery,
+        ConnectionContract,
         Query,
+        Scalar,
         Config,
         SettingsPatch,
         SettingsView
@@ -95,14 +98,14 @@ pub(crate) fn routes() -> Router<AppState> {
 )]
 pub(crate) struct Doc;
 
-fn signed_in(user: &AuthUser) -> ApiResult<()> {
+pub(super) fn signed_in(user: &AuthUser) -> ApiResult<()> {
     if user.is_guest() || user.uid().is_empty() {
         return Err(AppError::Unauthorized);
     }
     Ok(())
 }
 
-fn admin(user: &AuthUser) -> ApiResult<()> {
+pub(super) fn admin(user: &AuthUser) -> ApiResult<()> {
     signed_in(user)?;
     if !user.can(caps::ADMIN) {
         return Err(AppError::Forbidden);
@@ -149,43 +152,140 @@ async fn services(
     let mut services =
         serde_json::to_value(&conn.services).map_err(svod_kernel::storage::internal)?;
     services["command_permissions"] = serde_json::json!(&conn.command_permissions);
+    services["ingest_command"] = serde_json::json!(&conn.ingest_command);
     services["ui_permissions"] = serde_json::json!(&conn.ui_permissions);
     services["blob_permissions"] = serde_json::json!(&conn.blob_permissions);
     Ok(Json(services))
 }
 
 #[utoipa::path(post, path="/api/v1/plugin-host/connections/{id}/commands/{name}", tag="PluginHost",
-    params(("id"=String,Path),("name"=String,Path)), request_body=Object,
-    responses((status=200,body=Object),(status=400),(status=401),(status=403),(status=404),(status=409),(status=502),(status=503)))]
+    params(("id"=String,Path),("name"=String,Path),
+        ("X-Svod-Revision"=Option<String>,Header,nullable=false,description="Connection revision from GET /api/v1/queries")),
+    request_body(content=Value,content_type="application/json"),
+    responses((status=200,body=Value,content_type="application/json"),(status=400),(status=401),(status=403),(status=404),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=409),(status=413,body=String,content_type="text/plain"),
+        (status=415,body=String,content_type="text/plain"),
+        (status=422,body=String,content_type="text/plain"),(status=500),(status=502),(status=503)))]
 async fn command(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (_, connection) =
-        Registry::authorized_connection(&state, &user, &id, "commands.execute", None).await?;
-    if !connection.services.commands.contains(&name) {
+    signed_in(&user)?;
+    let snapshot = state.require::<Registry>().snapshot();
+    let connection = snapshot.connections.get(&id).ok_or(AppError::NotFound)?;
+    with_revision(
+        &headers,
+        || connection.contract_revision(snapshot.revision),
+        connection.execute_command(&state, &user, &name, &payload),
+    )
+    .await
+    .map(Json)
+}
+
+pub(super) async fn authorize_command(
+    state: &AppState,
+    user: &AuthUser,
+    connection: &crate::Connection,
+    name: &str,
+) -> ApiResult<()> {
+    let (_, active) =
+        Registry::authorized_connection(state, user, &connection.id, "commands.execute", None)
+            .await?;
+    if !std::ptr::eq(active.as_ref(), connection) || !connection.services.commands.contains(name) {
         return Err(AppError::NotFound);
     }
-    match connection.command_permissions.get(&name) {
-        Some(required) => svod_plugin_rbac::authorize_all(&state, &user, &id, required).await?,
-        None => admin(&user)?,
+    match connection.command_permissions.get(name) {
+        Some(required) => {
+            svod_plugin_rbac::authorize_all(state, user, &connection.id, required).await
+        }
+        None => admin(user),
     }
+}
+
+pub(super) async fn run_command(
+    state: &AppState,
+    user: &AuthUser,
+    connection: &crate::Connection,
+    name: &str,
+    payload: &Value,
+) -> ApiResult<Value> {
+    run_command_with_depth(state, user, connection, name, payload, 0).await
+}
+
+pub(super) async fn run_command_with_depth(
+    state: &AppState,
+    user: &AuthUser,
+    connection: &crate::Connection,
+    name: &str,
+    payload: &Value,
+    depth: u32,
+) -> ApiResult<Value> {
+    if crate::bindings::requires_confirmation(connection, name) {
+        return Err(AppError::Conflict(
+            "Use the operation registry to confirm this command".into(),
+        ));
+    }
+    dispatch_command(
+        state,
+        user,
+        connection,
+        name,
+        payload,
+        uuid::Uuid::new_v4(),
+        crate::bridge::Budget::for_event(depth),
+    )
+    .await
+}
+
+pub(super) async fn dispatch_command(
+    state: &AppState,
+    user: &AuthUser,
+    connection: &crate::Connection,
+    name: &str,
+    payload: &Value,
+    id: uuid::Uuid,
+    budget: crate::bridge::Budget,
+) -> ApiResult<Value> {
+    let contract = connection
+        .services
+        .command_contracts
+        .get(name)
+        .ok_or(AppError::NotFound)?;
+    contract.validate_input(payload)?;
     let delivery = Delivery {
         kind: Kind::Command.into(),
-        id: uuid::Uuid::new_v4().to_string(),
-        source: id,
-        name,
-        payload_json: serde_json::to_vec(&payload).map_err(svod_kernel::storage::internal)?,
+        id: id.to_string(),
+        source: connection.id.clone(),
+        name: name.into(),
+        payload_json: serde_json::to_vec(payload).map_err(svod_kernel::storage::internal)?,
         ..Default::default()
     };
-    let _permit = connection.acquire().await?;
-    let _settings = connection.settings.ready().await?;
-    connection
-        .deliver(&state, delivery, Some(&user))
+    if delivery.payload_json.len() > svod_plugin_protocol::MAX_MESSAGE_BYTES - 1024 {
+        return Err(AppError::BadRequest("Reduce the page size".into()));
+    }
+    let start = std::time::Instant::now();
+    let result = connection
+        .deliver_scoped(state, delivery, Some(user), budget)
         .await
-        .map(Json)
+        .and_then(|value| {
+            contract.validate_output(&value)?;
+            Ok(value)
+        });
+    if connection.services.workflow && name == "run" {
+        svod_kernel::telemetry::observe("workflow", "step", start.elapsed(), result.is_ok());
+    } else if connection.ingest_command.as_deref() == Some(name) {
+        svod_kernel::telemetry::observe("import", "page", start.elapsed(), result.is_ok());
+        if result.is_ok()
+            && let Some(rows) = payload.get("rows").and_then(Value::as_array)
+        {
+            svod_kernel::telemetry::count("import.rows", "processed", rows.len() as u64);
+        }
+    }
+    result
 }
 
 #[utoipa::path(get, path="/api/v1/plugin-host/packages", tag="PluginHost",
@@ -231,7 +331,7 @@ async fn settings(
 
 #[utoipa::path(patch, path="/api/v1/plugin-host/connections/{id}/settings", tag="PluginHost",
     params(("id"=String,Path)), request_body=SettingsPatch,
-    responses((status=200,description="Новая ревизия настроек подключения",body=uuid::Uuid),
+    responses((status=200,description="New connection settings revision",body=uuid::Uuid,content_type="application/json"),
         (status=400),(status=401),(status=403),(status=404),(status=409),(status=422),(status=502),(status=503)))]
 async fn update_settings(
     State(state): State<AppState>,
@@ -249,7 +349,7 @@ async fn update_settings(
 
 #[utoipa::path(put, path="/api/v1/plugin-host/connections/{id}", tag="PluginHost",
     params(("id"=String,Path)), request_body=Activation,
-    responses((status=200, description="Ревизия реестра", body=u64),
+    responses((status=200, description="Registry revision", body=u64, content_type="application/json"),
         (status=400),(status=401),(status=403),(status=409),(status=502)))]
 async fn activate(
     State(state): State<AppState>,
@@ -262,7 +362,7 @@ async fn activate(
 }
 
 #[utoipa::path(delete, path="/api/v1/plugin-host/connections/{id}", tag="PluginHost",
-    params(("id"=String,Path)), responses((status=200, description="Ревизия реестра", body=u64),
+    params(("id"=String,Path)), responses((status=200, description="Registry revision", body=u64, content_type="application/json"),
         (status=400),(status=401),(status=403),(status=404),(status=409)))]
 async fn deactivate(
     State(state): State<AppState>,
@@ -276,7 +376,7 @@ async fn deactivate(
 macro_rules! lifecycle_action {
     ($handler:ident, $action:ident, $path:literal) => {
         #[utoipa::path(post, path=$path, tag="PluginHost", params(("id"=String,Path)),
-            responses((status=200, description="Ревизия реестра", body=u64),
+            responses((status=200, description="Registry revision", body=u64, content_type="application/json"),
                 (status=400),(status=401),(status=403),(status=404),(status=409),(status=502)))]
         async fn $handler(
             State(state): State<AppState>,
@@ -309,7 +409,7 @@ lifecycle_action!(
 
 #[utoipa::path(post, path="/api/v1/plugin-host/connections/{id}/update", tag="PluginHost",
     params(("id"=String,Path)), request_body=Update,
-    responses((status=200, description="Ревизия реестра", body=u64),
+    responses((status=200, description="Registry revision", body=u64, content_type="application/json"),
         (status=400),(status=401),(status=403),(status=404),(status=409),(status=422),(status=502)))]
 async fn update(
     State(state): State<AppState>,
@@ -331,33 +431,47 @@ async fn change(state: &AppState, id: String, action: Action) -> ApiResult<Json<
 }
 
 #[utoipa::path(get, path="/api/v1/plugin-host/connections/{id}/openapi.json", tag="PluginHost",
-    params(("id"=String,Path)), responses((status=200, description="OpenAPI подключения"),(status=401),(status=403),(status=404)))]
+    params(("id"=String,Path)), responses((status=200,description="Connection OpenAPI",body=Object),
+        (status=401),(status=403),(status=404),(status=500)))]
 async fn spec(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let access = svod_plugin_rbac::PermissionSet::load(&state, &user).await?;
-    if !access.allows("queries.execute", &id) {
+    let snapshot = state.require::<Registry>().snapshot();
+    let can_query = access.allows("queries.execute", &id);
+    let is_admin = user.can(caps::ADMIN);
+    let connection = snapshot.connections.get(&id);
+    if !can_query && !connection.is_some_and(|c| c.has_visible_commands(&access, is_admin)) {
         return Err(AppError::Forbidden);
     }
-    let snapshot = state.require::<Registry>().snapshot();
-    let connection = snapshot.connections.get(&id).ok_or(AppError::NotFound)?;
+    let connection = connection.ok_or(AppError::NotFound)?;
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(connection.visible_document(&access)),
+        Json(connection.visible_document(&access, is_admin)),
     )
         .into_response())
+}
+
+#[derive(Serialize, ToSchema)]
+struct ConnectionContract {
+    package: String,
+    version: String,
+    /// Opaque value for the X-Svod-Revision request header.
+    revision: String,
+    fingerprint: String,
 }
 
 #[derive(Serialize, ToSchema)]
 struct Discovery {
     revision: u64,
     connections: BTreeMap<String, Vec<Query>>,
+    contracts: BTreeMap<String, ConnectionContract>,
 }
 
-#[utoipa::path(get, path="/api/v1/queries", tag="PluginHost",
-    responses((status=200, body=Discovery),(status=401)))]
+#[utoipa::path(get, path="/api/v1/queries", operation_id="queries", tag="PluginHost",
+    responses((status=200, body=Discovery),(status=401),(status=500)))]
 async fn queries(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -366,16 +480,15 @@ async fn queries(
     let current = state.require::<Registry>().snapshot();
     let access = svod_plugin_rbac::PermissionSet::load(&state, &user).await?;
     let mut connections = BTreeMap::new();
-    for connection in current
-        .connections
-        .values()
-        .filter(|c| access.allows("queries.execute", &c.id))
-    {
+    let mut contracts = BTreeMap::new();
+    let is_admin = user.can(caps::ADMIN);
+    for connection in current.connections.values() {
+        let can_query = access.allows("queries.execute", &connection.id);
         let mut queries = Vec::new();
         for contract in connection
             .queries
             .iter()
-            .filter(|q| access.allows_all(&q.required_permissions, &connection.id))
+            .filter(|q| can_query && access.allows_all(&q.required_permissions, &connection.id))
         {
             let mut query = contract.clone();
             query.relations.retain(|_, link| {
@@ -392,29 +505,204 @@ async fn queries(
             });
             queries.push(query);
         }
-        if !queries.is_empty() {
+        if !queries.is_empty() || connection.has_visible_commands(&access, is_admin) {
+            contracts.insert(
+                connection.id.clone(),
+                ConnectionContract {
+                    package: connection.package.clone(),
+                    version: connection.version.clone(),
+                    revision: connection.contract_revision(current.revision),
+                    fingerprint: connection.ui_fingerprint(),
+                },
+            );
             connections.insert(connection.id.clone(), queries);
         }
     }
     Ok(Json(Discovery {
         revision: current.revision,
         connections,
+        contracts,
     }))
 }
 
+pub(crate) const REVISION_HEADER: &str = "X-Svod-Revision";
+
+pub(crate) fn execution_operation() -> utoipa::openapi::path::Operation {
+    <__path_execute as utoipa::Path>::operation()
+}
+
+pub(crate) fn command_operation() -> utoipa::openapi::path::Operation {
+    <__path_command as utoipa::Path>::operation()
+}
+
+#[utoipa::path(post, path="/api/v1/extensions/{id}/{name}/{variant}", operation_id="executeExtension", tag="PluginHost",
+    params(("id"=String,Path),("name"=String,Path),("variant"=String,Path),
+        ("X-Svod-Revision"=Option<String>,Header,nullable=false,description="Connection revision from GET /api/v1/queries")),
+    request_body=Object,
+    responses((status=200,description="Result rows",body=[Object]),
+        (status=202,description="Query queued",body=inline(crate::jobs::JobReceipt)),
+        (status=429,body=svod_kernel::error::ErrorBody,headers(("Retry-After"=u32))),
+        (status=400),(status=401),(status=403),(status=404),(status=409,description="Connection changed or a conflict occurred during execution"),
+        (status=413,body=String,content_type="text/plain"),
+        (status=415,body=String,content_type="text/plain"),
+        (status=422,body=String,content_type="text/plain"),(status=500),(status=502),(status=503)))]
 async fn execute(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path((id, name, variant)): Path<(String, String, String)>,
+    headers: HeaderMap,
     Json(args): Json<Value>,
-) -> ApiResult<Json<Vec<Value>>> {
+) -> ApiResult<Response> {
     signed_in(&user)?;
     let current = state.require::<Registry>().snapshot();
     let connection = current.connections.get(&id).ok_or(AppError::NotFound)?;
-    let query = connection
-        .queries
-        .iter()
-        .find(|q| q.publish && q.name == name && q.variant == variant)
-        .ok_or(AppError::NotFound)?;
-    connection.call(&state, &user, query, args).await.map(Json)
+    with_revision(
+        &headers,
+        || connection.contract_revision(current.revision),
+        async {
+            let query = connection
+                .queries
+                .iter()
+                .find(|q| q.publish && q.name == name && q.variant == variant)
+                .ok_or(AppError::NotFound)?;
+            match connection
+                .call_with_budget(&state, &user, query, &args, None)
+                .await
+            {
+                Ok(rows) => Ok(Json(rows).into_response()),
+                Err(AppError::RateLimited(_)) => {
+                    let receipt = crate::jobs::defer_query(
+                        &state,
+                        &user,
+                        connection,
+                        query,
+                        args,
+                        current.revision,
+                    )
+                    .await?;
+                    Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
+                }
+                Err(error) => Err(error),
+            }
+        },
+    )
+    .await
+}
+
+async fn with_revision<T>(
+    headers: &HeaderMap,
+    expected: impl FnOnce() -> String,
+    execute: impl Future<Output = ApiResult<T>>,
+) -> ApiResult<T> {
+    let supplied = headers.get_all(REVISION_HEADER);
+    let mut supplied = supplied.iter();
+    if let Some(token) = supplied.next()
+        && (supplied.next().is_some() || token.as_bytes() != expected().as_bytes())
+    {
+        return Err(AppError::Conflict("connection registry changed".into()));
+    }
+    execute.await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use axum::http::{HeaderName, HeaderValue};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::registry::contract_revision;
+
+    #[tokio::test]
+    async fn stale_or_duplicate_revision_never_executes() -> anyhow::Result<()> {
+        let header = HeaderName::from_bytes(REVISION_HEADER.as_bytes())?;
+        let launch_id = Uuid::from_u128(1);
+        let revision = u64::MAX;
+        let expected = || contract_revision(revision, launch_id);
+        let calls = Cell::new(0);
+        let execute = || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+
+        // These adjacent revisions round to the same JavaScript number.
+        for stale in [
+            contract_revision(revision - 1, launch_id),
+            contract_revision(revision, Uuid::from_u128(2)),
+            String::new(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header.clone(), HeaderValue::from_str(&stale)?);
+            assert!(matches!(
+                with_revision(&headers, expected, execute()).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+
+        let mut headers = HeaderMap::new();
+        let token = HeaderValue::from_str(&expected())?;
+        headers.insert(header.clone(), token.clone());
+        headers.append(header.clone(), token.clone());
+        assert!(matches!(
+            with_revision(&headers, expected, execute()).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(calls.get(), 0);
+
+        headers.insert(header, token);
+        with_revision(&headers, expected, execute()).await?;
+        with_revision(&HeaderMap::new(), expected, execute()).await?;
+        assert_eq!(calls.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn static_plugin_contracts_describe_the_existing_routes() -> anyhow::Result<()> {
+        let doc = serde_json::to_value(Doc::openapi())?;
+        let command = &doc["paths"]["/api/v1/plugin-host/connections/{id}/commands/{name}"]["post"];
+        let revision = command["parameters"]
+            .as_array()
+            .and_then(|params| params.iter().find(|param| param["name"] == REVISION_HEADER))
+            .ok_or_else(|| anyhow::anyhow!("Missing command revision parameter"))?;
+        assert_eq!(revision["in"], "header");
+        assert_ne!(revision["required"], true);
+        assert!(command["responses"].get("409").is_some());
+
+        let contracts = &doc["components"]["schemas"]["ConnectionContract"]["properties"];
+        assert_eq!(contracts["fingerprint"]["type"], "string");
+        let extension = &doc["paths"]["/api/v1/extensions/{id}/{name}/{variant}"]["post"];
+        assert_eq!(extension["operationId"], "executeExtension");
+        assert_eq!(
+            extension["requestBody"]["content"]["application/json"]["schema"]["type"],
+            "object"
+        );
+        let rows = &extension["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(rows["type"], "array");
+        assert_eq!(rows["items"]["type"], "object");
+        assert!(extension["responses"].get("409").is_some());
+
+        let queries = &doc["paths"]["/api/v1/queries"]["get"];
+        assert_eq!(queries["operationId"], "queries");
+        let schemas = &doc["components"]["schemas"];
+        let required = schemas["Discovery"]["required"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing required discovery fields"))?;
+        assert!(
+            ["revision", "connections", "contracts"]
+                .iter()
+                .all(|name| required.contains(&json!(name)))
+        );
+        assert_eq!(
+            schemas["ConnectionContract"]["properties"]["revision"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schemas["Query"]["properties"]["inputs"]["additionalProperties"]["$ref"],
+            "#/components/schemas/Scalar"
+        );
+        assert!(schemas.get("Scalar").is_some());
+        Ok(())
+    }
 }

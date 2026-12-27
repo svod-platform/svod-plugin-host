@@ -4,15 +4,16 @@ use diesel_async::{
 
 use super::*;
 use crate::{
-    MIGRATIONS, Registry,
+    Connection, MIGRATIONS, Registry,
     manifest::Activation,
     registry::{Action, Update},
 };
+use svod_kernel::storage::PgPool;
 
 async fn test_pool() -> Result<PgPool> {
-    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(std::env::var(
-        "ASOC_TEST_DATABASE_URL",
-    )?);
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+        std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("SVOD_TEST_DATABASE_URL"))?,
+    );
     let pool = PgPool::builder(manager).max_size(1).build()?;
     {
         let mut db = pool.get().await?;
@@ -26,7 +27,7 @@ async fn test_pool() -> Result<PgPool> {
 
 fn plugin_root() -> Result<PathBuf> {
     Ok(PathBuf::from(
-        std::env::var_os("ASOC_PLUGIN_ROOT").context("set ASOC_PLUGIN_ROOT")?,
+        std::env::var_os("SVOD_PLUGIN_ROOT").context("set SVOD_PLUGIN_ROOT")?,
     ))
 }
 
@@ -61,7 +62,7 @@ fn defaults_do_not_replace_explicit_values_or_store_secrets() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+#[ignore = "requires SVOD_TEST_DATABASE_URL and make runtime-info in SVOD_PLUGIN_ROOT"]
 async fn live_settings_survive_reconnect_and_rollback_on_write_failure() -> Result<()> {
     let root = plugin_root()?;
     let pool = test_pool().await?;
@@ -92,9 +93,15 @@ async fn live_settings_survive_reconnect_and_rollback_on_write_failure() -> Resu
             ),
         )
         .await?;
-    let updated = runtime(conn).await?;
-    assert_eq!(updated["pid"], initial["pid"]);
-    assert_eq!(updated["label"], "alpha");
+    let updated_snapshot = registry.snapshot();
+    let updated = updated_snapshot
+        .connections
+        .get(id)
+        .context("settings were not published")?;
+    assert_eq!(runtime(updated).await?["label"], "alpha");
+    let still_running = runtime(conn).await?;
+    assert_eq!(still_running["pid"], initial["pid"]);
+    assert_eq!(still_running["label"], initial["label"]);
     assert!(matches!(
         registry
             .patch(id.into(), patch(view.revision, BTreeMap::new()))
@@ -111,14 +118,125 @@ async fn live_settings_survive_reconnect_and_rollback_on_write_failure() -> Resu
         registry.patch(id.into(), label("bad")).await,
         Err(AppError::Internal(_))
     ));
-    assert_eq!(runtime(conn).await?["label"], "alpha");
-    assert_eq!(conn.settings.view(&conn.client).await?.revision, revision);
+    let after_failed_write = registry.snapshot();
+    let unchanged = after_failed_write
+        .connections
+        .get(id)
+        .context("settings were lost")?;
+    assert_eq!(runtime(unchanged).await?["label"], "alpha");
+    assert_eq!(
+        unchanged.settings.view(&unchanged.client).await?.revision,
+        revision
+    );
     drop(snapshot);
     drop(registry);
     let restarted = Registry::load(root, pool).await?.snapshot();
     let new = restarted.connections.get(id).context("failed to restore")?;
     assert_eq!(runtime(new).await?["label"], "alpha");
     assert_eq!(new.instance, instance);
+    assert_eq!(new.settings.view(&new.client).await?.revision, revision);
+    assert_eq!(restarted.revision, updated_snapshot.revision);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and make runtime-info in SVOD_PLUGIN_ROOT"]
+async fn replica_refresh_keeps_unchanged_processes_and_rejects_stale_connections() -> Result<()> {
+    use std::sync::Arc;
+
+    let root = plugin_root()?;
+    let pool = test_pool().await?;
+    let first = Registry::load(root.clone(), pool.clone()).await?;
+    first.transition("live".into(), activate("one")).await?;
+    first.transition("other".into(), activate("other")).await?;
+    let second = Registry::load(root, pool.clone()).await?;
+    let old = second.snapshot();
+    let live = old
+        .connections
+        .get("live")
+        .context("missing live connection")?;
+    let other = old
+        .connections
+        .get("other")
+        .context("missing unchanged connection")?;
+    assert_eq!(first.snapshot().revision, old.revision);
+    second.ensure_current(live).await?;
+    let revision = live.settings.view(&live.client).await?.revision;
+    let patch = |label| SettingsPatch {
+        revision,
+        settings: fields(label),
+        reset: vec![],
+    };
+    let updated_revision = first.patch("live".into(), patch("two")).await?;
+    assert_ne!(updated_revision, revision);
+    assert!(matches!(
+        second.ensure_current(live).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        second.patch("live".into(), patch("stale")).await,
+        Err(AppError::Conflict(_))
+    ));
+
+    second.refresh().await?;
+    let refreshed = second.snapshot();
+    let updated = refreshed
+        .connections
+        .get("live")
+        .context("missing updated connection")?;
+    assert_eq!(refreshed.revision, first.snapshot().revision);
+    assert_ne!(refreshed.revision, old.revision);
+    assert!(Arc::ptr_eq(
+        refreshed
+            .connections
+            .get("other")
+            .context("lost unchanged connection")?,
+        other
+    ));
+    second.ensure_current(updated).await?;
+    assert_eq!(
+        updated.settings.view(&updated.client).await?.revision,
+        updated_revision
+    );
+    assert_eq!(runtime(updated).await?["label"], "two");
+    assert_eq!(runtime(live).await?["label"], "one");
+
+    first.transition("live".into(), Action::Restart).await?;
+    assert!(matches!(
+        second.ensure_current(updated).await,
+        Err(AppError::Conflict(_))
+    ));
+    second.refresh().await?;
+    let restarted = second.snapshot();
+    let running = restarted
+        .connections
+        .get("live")
+        .context("missing restarted connection")?;
+    let after_restart = running.settings.view(&running.client).await?.revision;
+    assert_ne!(after_restart, updated_revision);
+    assert_eq!(restarted.revision, first.snapshot().revision);
+
+    first.transition("live".into(), Action::Stop).await?;
+    assert!(matches!(
+        second.ensure_current(running).await,
+        Err(AppError::Conflict(_))
+    ));
+    second.refresh().await?;
+    assert!(!second.snapshot().connections.contains_key("live"));
+    assert_eq!(second.snapshot().revision, first.snapshot().revision);
+
+    pool.get()
+        .await?
+        .batch_execute(
+            "INSERT INTO plugin_host_connections (id, package, version, settings, digest)
+         VALUES ('unavailable', 'missing', '1.0.0', '{}', 'missing')",
+        )
+        .await?;
+    assert!(matches!(
+        second.transition("other".into(), Action::Stop).await,
+        Err(AppError::Conflict(_))
+    ));
+    second.ensure_current(other).await?;
     Ok(())
 }
 
@@ -138,7 +256,7 @@ fn activate(label: &str) -> Action {
 }
 
 #[tokio::test]
-#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+#[ignore = "requires SVOD_TEST_DATABASE_URL and make runtime-info in SVOD_PLUGIN_ROOT"]
 async fn dependency_changes_cannot_break_active_consumers() -> Result<()> {
     let source = PackageTree::new().await?;
     let pool = test_pool().await?;
@@ -189,7 +307,7 @@ async fn dependency_changes_cannot_break_active_consumers() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+#[ignore = "requires SVOD_TEST_DATABASE_URL and make runtime-info in SVOD_PLUGIN_ROOT"]
 async fn inactive_package_keeps_pinned_contracts_without_starting_the_old_protocol() -> Result<()> {
     let tree = PackageTree::new().await?;
     let registry = Registry::load(tree.0.clone(), test_pool().await?).await?;
@@ -223,18 +341,20 @@ async fn inactive_package_keeps_pinned_contracts_without_starting_the_old_protoc
 }
 
 #[tokio::test]
-#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+#[ignore = "requires SVOD_TEST_DATABASE_URL and make runtime-info in SVOD_PLUGIN_ROOT"]
 async fn handlers_and_read_scopes_are_checked_before_side_effects() -> Result<()> {
     use std::sync::Arc;
     use svod_kernel::platform::Platform;
-    use svod_plugin_protocol::v2::{SubmitRequest, host_server::Host};
+    use svod_plugin_protocol::v3::{SubmitRequest, host_server::Host};
     use tonic::{Code, Request};
 
     let tree = PackageTree::new().await?;
     let registry = Arc::new(Registry::load(tree.0.clone(), test_pool().await?).await?);
     let path = tree.0.join("runtime_info/0.2.0/manifest.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&path).await?)?;
-    manifest["services"] = json!({"commands":["missing"]});
+    manifest["services"] = json!({"commands":["missing"],"command_contracts":{"missing":{
+        "version":1,"input":{"type":"object"},"output":{"type":"object"}
+    }}});
     fs::write(&path, serde_json::to_vec(&manifest)?).await?;
     assert!(matches!(
         registry.transition("demo".into(), activate("one")).await,
@@ -258,7 +378,7 @@ async fn handlers_and_read_scopes_are_checked_before_side_effects() -> Result<()
             idempotency_key: "test".into(),
             payload_json: b"invalid json".to_vec(),
         });
-        req.metadata_mut().insert("x-asoc-call", token.parse()?);
+        req.metadata_mut().insert("x-svod-call", token.parse()?);
         Ok(req)
     };
     assert_eq!(
@@ -275,7 +395,7 @@ async fn handlers_and_read_scopes_are_checked_before_side_effects() -> Result<()
     let command = source.begin(
         &state,
         None,
-        Some(svod_plugin_protocol::v2::delivery::Kind::Command),
+        Some(svod_plugin_protocol::v3::delivery::Kind::Command),
         Default::default(),
     )?;
     let expired = submit(&command.token)?;
@@ -308,7 +428,7 @@ struct PackageTree(PathBuf);
 
 impl PackageTree {
     async fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("asoc-lifecycle-{}", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("svod-lifecycle-{}", Uuid::new_v4()));
         fs::create_dir(&path).await?;
         let tree = Self(path);
         tree.copy(&plugin_root()?.join("runtime_info/0.2.0"), "0.2.0")
@@ -333,7 +453,7 @@ impl Drop for PackageTree {
 }
 
 #[tokio::test]
-#[ignore = "requires ASOC_TEST_DATABASE_URL and make runtime-info in ASOC_PLUGIN_ROOT"]
+#[ignore = "requires SVOD_TEST_DATABASE_URL and make runtime-info in SVOD_PLUGIN_ROOT"]
 async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers() -> Result<()> {
     let tree = PackageTree::new().await?;
     use svod_plugin_rbac::{PermissionSnapshot, PermissionSource};
@@ -358,12 +478,12 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
     let instance = old.instance;
 
     transition(activate("beta")).await?;
-    assert_eq!(runtime(old).await?["label"], "beta");
+    assert_eq!(runtime(old).await?["label"], "alpha");
     transition(Action::Stop).await?;
     assert!(!registry.snapshot().connections.contains_key(id));
     assert!(registry.permissions().scopes_for(key).is_empty());
     assert!(matches!(registry.catalog().await?.as_slice(), [p] if !p.active && p.key == key));
-    assert_eq!(runtime(old).await?["label"], "beta");
+    assert_eq!(runtime(old).await?["label"], "alpha");
     transition(activate("gamma")).await?;
     let reloaded = Registry::load(tree.0.clone(), pool.clone()).await?;
     assert!(!reloaded.snapshot().connections.contains_key(id));
@@ -448,12 +568,12 @@ async fn lifecycle_stop_reinstall_and_delete_preserve_pins_and_snapshot_readers(
 }
 
 #[tokio::test]
-#[ignore = "also requires ASOC_TEST_RUNTIME_INFO_UPGRADE pointing to a provisioned newer runtime_info version directory"]
+#[ignore = "also requires SVOD_TEST_RUNTIME_INFO_UPGRADE pointing to a provisioned newer runtime_info version directory"]
 async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Result<()> {
     let tree = PackageTree::new().await?;
     let upgrade = PathBuf::from(
-        std::env::var_os("ASOC_TEST_RUNTIME_INFO_UPGRADE")
-            .context("set ASOC_TEST_RUNTIME_INFO_UPGRADE")?,
+        std::env::var_os("SVOD_TEST_RUNTIME_INFO_UPGRADE")
+            .context("set SVOD_TEST_RUNTIME_INFO_UPGRADE")?,
     );
     let parsed: Value = serde_json::from_slice(&fs::read(upgrade.join("manifest.json")).await?)?;
     let version = parsed["version"]
@@ -475,6 +595,9 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
     transition(activate("alpha")).await?;
     let first = registry.snapshot();
     let original = first.connections.get(id).context("missing first process")?;
+    let original_ui = original
+        .embedded_ui()
+        .context("missing original interface")?;
     let update = |version: &str| {
         Action::Update(Update {
             version: version.into(),
@@ -527,6 +650,8 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
         .context("missing upgraded process")?;
     assert_eq!(current.version, version);
     assert_eq!(current.instance, original.instance);
+    let current_ui = current.embedded_ui().context("missing updated interface")?;
+    assert_eq!(original.embedded_ui(), Some(original_ui));
     assert_eq!(runtime(current).await?["label"], "beta");
     assert_eq!(runtime(original).await?["label"], "alpha");
     let reloaded = Registry::load(tree.0.clone(), pool).await?;
@@ -536,6 +661,14 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
     );
     let transition = |action| reloaded.transition(id.into(), action);
     let revision = reloaded.snapshot().revision;
+    assert_eq!(
+        reloaded
+            .snapshot()
+            .connections
+            .get(id)
+            .and_then(|c| c.embedded_ui()),
+        Some(current_ui)
+    );
 
     let manifest = tree.0.join("runtime_info/0.2.0/manifest.json");
     let mut old_manifest = fs::read(&manifest).await?;
@@ -557,6 +690,7 @@ async fn lifecycle_upgrade_and_rollback_commit_only_verified_releases() -> Resul
         .context("missing rollback process")?;
     assert_eq!(previous.instance, original.instance);
     assert_eq!(previous.digest, original.digest);
+    assert_eq!(previous.embedded_ui(), Some(original_ui));
     assert_eq!(runtime(previous).await?["label"], "alpha");
     assert!(matches!(
         transition(Action::Rollback).await,

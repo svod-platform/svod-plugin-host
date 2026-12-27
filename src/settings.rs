@@ -4,30 +4,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use diesel::{
-    sql_query,
-    sql_types::{Jsonb, Text},
-};
-use diesel_async::RunQueryDsl;
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use svod_kernel::{
-    error::{ApiResult, AppError},
-    storage::{PgPool, internal},
-};
+use svod_kernel::error::{ApiResult, AppError};
 use svod_plugin_sdk::{Client, ReloadError};
-use tokio::{
-    fs,
-    sync::{RwLock, RwLockReadGuard},
-};
+use tokio::fs;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{
-    Connection,
-    manifest::{identifier, regular_file},
-};
+use crate::manifest::{identifier, regular_file};
 
 #[derive(Clone, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -79,63 +65,140 @@ fn validator(schema: &Value) -> Result<Validator> {
     jsonschema::options()
         .should_validate_formats(true)
         .build(schema)
-        .map_err(|_| anyhow::anyhow!("Некорректная JSON Schema настроек"))
+        .map_err(|_| anyhow::anyhow!("Invalid settings JSON Schema"))
 }
 
 impl Config {
+    pub(crate) fn ui_schema(&self) -> Value {
+        fn remove_defaults(schema: &mut Value) {
+            if let Some(items) = schema.as_array_mut() {
+                items.iter_mut().for_each(remove_defaults);
+                return;
+            }
+            let Some(obj) = schema.as_object_mut() else {
+                return;
+            };
+            obj.remove("default");
+            for key in [
+                "$defs",
+                "definitions",
+                "properties",
+                "patternProperties",
+                "dependentSchemas",
+                "dependencies",
+            ] {
+                if let Some(children) = obj.get_mut(key).and_then(Value::as_object_mut) {
+                    children.values_mut().for_each(remove_defaults);
+                }
+            }
+            for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+                if let Some(children) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                    children.iter_mut().for_each(remove_defaults);
+                }
+            }
+            for key in [
+                "additionalItems",
+                "additionalProperties",
+                "contains",
+                "contentSchema",
+                "else",
+                "if",
+                "items",
+                "not",
+                "propertyNames",
+                "then",
+                "unevaluatedItems",
+                "unevaluatedProperties",
+            ] {
+                if let Some(child) = obj.get_mut(key) {
+                    remove_defaults(child);
+                }
+            }
+        }
+
+        // Root constraints can depend on secrets; publish only the editable fields.
+        let properties: serde_json::Map<_, _> = self.schema["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !self.secrets.contains(name))
+            .map(|(name, schema)| {
+                let mut schema = schema.clone();
+                remove_defaults(&mut schema);
+                (name.clone(), schema)
+            })
+            .collect();
+        let required: Vec<_> = self.schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| properties.contains_key(*name))
+            .collect();
+        let mut schema = json!({
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": false,
+        });
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        schema
+    }
+
     pub fn compile(&self) -> Result<Validator> {
         ensure!(
             self.schema["type"] == "object",
-            "Настройки должны быть объектом"
+            "Settings must be an object"
         );
         let fields = self.schema["properties"]
             .as_object()
-            .context("Нужны config.schema.properties")?;
+            .context("config.schema.properties is required")?;
         let mut keys = BTreeSet::new();
         for name in &self.secrets {
             ensure!(
                 identifier(name) && keys.insert(name) && fields.contains_key(name),
-                "Недопустимый секрет"
+                "Invalid secret"
             );
             ensure!(
                 self.defaults.get(name).is_none_or(|v| v == "")
                     && fields[name].get("default").is_none(),
-                "Секрету нельзя задать значение по умолчанию"
+                "Secret cannot have a default value"
             );
         }
         ensure!(
             self.defaults.keys().all(|k| fields.contains_key(k)),
-            "Неизвестный параметр в config.defaults"
+            "Unknown parameter in config.defaults"
         );
         if let Some(form) = &self.ui_form {
             let widgets = form["fields"]
                 .as_array()
-                .context("Ожидается массив config.ui_form.fields")?;
+                .context("Expected config.ui_form.fields array")?;
             let mut ids = BTreeSet::new();
             for field in widgets {
-                let id = field["id"].as_str().context("Не задан id поля")?;
-                let kind = field["type"].as_str().context("Не задан тип поля")?;
+                let id = field["id"].as_str().context("Field id is missing")?;
+                let kind = field["type"].as_str().context("Field type is missing")?;
                 ensure!(
                     !id.is_empty() && !kind.is_empty() && ids.insert(id),
-                    "Пустое или повторное поле формы"
+                    "Empty or duplicate form field"
                 );
                 ensure!(
                     matches!(kind, "button" | "info") || fields.contains_key(id),
-                    "Поля формы нет в схеме"
+                    "Form field is not in the schema"
                 );
                 ensure!(
                     !self.secrets.iter().any(|key| key == id)
                         || field.get("defaultValue").is_none(),
-                    "Секрет в форме должен быть пустым"
+                    "Form secret must be empty"
                 );
             }
             for condition in widgets.iter().filter_map(|field| field.get("condition")) {
                 let key = condition["fieldId"]
                     .as_str()
-                    .context("Не задано поле условия")?;
+                    .context("Condition field is missing")?;
                 ensure!(
                     ids.contains(key) && condition.get("value").is_some(),
-                    "Некорректная ссылка в условии формы"
+                    "Invalid form condition reference"
                 );
                 ensure!(
                     match condition["operator"].as_str() {
@@ -143,7 +206,7 @@ impl Config {
                         Some("greaterThan" | "lessThan") => condition["value"].is_number(),
                         _ => false,
                     },
-                    "Некорректное условие формы"
+                    "Invalid form condition"
                 );
             }
         }
@@ -157,7 +220,7 @@ impl Config {
     fn resolve(&self, settings: BTreeMap<String, Value>) -> Result<Value> {
         ensure!(
             settings.keys().all(|key| self.editable(key)),
-            "Неизвестный или секретный параметр"
+            "Unknown or secret parameter"
         );
         let mut values: serde_json::Map<_, _> = settings.into_iter().collect();
         for (key, value) in &self.defaults {
@@ -169,27 +232,12 @@ impl Config {
     }
 }
 
-pub(crate) struct Applied {
-    revision: Uuid,
-    values: Value,
-    usable: bool,
-}
-
-impl Applied {
-    fn new(values: Value) -> Self {
-        Self {
-            revision: Uuid::new_v4(),
-            values,
-            usable: true,
-        }
-    }
-}
-
 pub(crate) struct Settings {
     spec: Config,
     validator: Validator,
     secret_dir: PathBuf,
-    applied: RwLock<Applied>,
+    revision: Uuid,
+    values: Value,
 }
 
 impl Settings {
@@ -197,15 +245,17 @@ impl Settings {
         spec: Config,
         secret_dir: PathBuf,
         values: BTreeMap<String, Value>,
+        revision: Uuid,
     ) -> Result<Self> {
         let validator = spec.compile()?;
-        let mut applied = Applied::new(spec.resolve(values)?);
-        Self::validate(&spec, &validator, &secret_dir, &mut applied.values).await?;
+        let mut values = spec.resolve(values)?;
+        Self::validate(&spec, &validator, &secret_dir, &mut values).await?;
         Ok(Self {
             spec,
             validator,
             secret_dir,
-            applied: RwLock::new(applied),
+            revision,
+            values,
         })
     }
 
@@ -222,40 +272,30 @@ impl Settings {
             }
             regular_file(&path)
                 .await
-                .context("Секрет подключения должен быть обычным файлом")?;
+                .context("Connection secret must be a regular file")?;
             ensure!(
                 fs::canonicalize(&path).await? == path,
-                "Недопустимый путь к секрету"
+                "Invalid secret path"
             );
             let value = fs::read_to_string(path)
                 .await
-                .context("Секрет подключения не прочитан")?;
-            ensure!(!value.is_empty(), "Пустой секрет подключения");
+                .context("Connection secret was not read")?;
+            ensure!(!value.is_empty(), "Connection secret is empty");
             values[name] = Value::String(value);
         }
         ensure!(
             validator.is_valid(values),
-            "Настройки не соответствуют config.schema"
+            "Settings do not match config.schema"
         );
         Ok(())
     }
 
-    pub fn initial(&mut self) -> &Value {
-        &self.applied.get_mut().values
+    pub fn initial(&self) -> &Value {
+        &self.values
     }
 
     pub fn hot_reload(&self) -> bool {
         self.spec.hot_reload
-    }
-
-    pub async fn ready(&self) -> ApiResult<RwLockReadGuard<'_, Applied>> {
-        let guard = self.applied.read().await;
-        if !guard.usable {
-            return Err(AppError::NotConfigured(
-                "Повторно активируйте подключение".into(),
-            ));
-        }
-        Ok(guard)
     }
 
     fn public(&self, values: &Value) -> BTreeMap<String, Value> {
@@ -268,14 +308,12 @@ impl Settings {
             .collect()
     }
 
-    pub(crate) async fn public_values(&self) -> BTreeMap<String, Value> {
-        let applied = self.applied.read().await;
-        self.public(&applied.values)
+    pub(crate) fn public_values(&self) -> BTreeMap<String, Value> {
+        self.public(&self.values)
     }
 
     pub async fn check_initial(&self, client: &Client) -> ApiResult<()> {
-        self.check_runtime(client, &self.applied.read().await.values)
-            .await
+        self.check_runtime(client, &self.values).await
     }
 
     async fn runtime(&self, client: &Client) -> ApiResult<Option<(Value, Validator)>> {
@@ -285,9 +323,9 @@ impl Settings {
         let schema = client
             .settings_schema()
             .await
-            .map_err(|_| AppError::BadGateway("Плагин не вернул схему настроек".into()))?;
+            .map_err(|_| AppError::BadGateway("Plugin did not return a settings schema".into()))?;
         let check = validator(&schema).map_err(|_| {
-            AppError::BadGateway("Плагин вернул некорректную схему настроек".into())
+            AppError::BadGateway("Plugin returned an invalid settings schema".into())
         })?;
         Ok(Some((schema, check)))
     }
@@ -297,120 +335,71 @@ impl Settings {
             && !check.is_valid(values)
         {
             return Err(AppError::BadRequest(
-                "Настройки не соответствуют текущим ограничениям плагина".into(),
+                "Settings do not comply with the plugin's current constraints".into(),
             ));
         }
         Ok(())
     }
 
     pub async fn view(&self, client: &Client) -> ApiResult<SettingsView> {
-        let active = self.ready().await?;
         Ok(SettingsView {
-            revision: active.revision,
-            settings: self.public(&active.values),
+            revision: self.revision,
+            settings: self.public_values(),
             config: self.spec.clone(),
             runtime_schema: self.runtime(client).await?.map(|(schema, _)| schema),
         })
     }
 
-    pub async fn replace(
-        &self,
-        conn: &Connection,
-        pool: &PgPool,
-        settings: BTreeMap<String, Value>,
-    ) -> ApiResult<Uuid> {
-        let mut active = self.applied.write().await;
-        self.apply(conn, pool, &mut active, settings).await
-    }
-
-    pub async fn update(
-        &self,
-        conn: &Connection,
-        pool: &PgPool,
-        patch: SettingsPatch,
-    ) -> ApiResult<Uuid> {
+    pub(crate) fn patch_fields(&self, patch: SettingsPatch) -> ApiResult<BTreeMap<String, Value>> {
         if !self.spec.hot_reload {
-            return Err(AppError::Conflict(
-                "Пакет требует повторной активации".into(),
-            ));
+            return Err(AppError::Conflict("Package requires reactivation".into()));
         }
-        let mut active = self.applied.write().await;
-        if !active.usable || patch.revision != active.revision {
-            return Err(AppError::Conflict(
-                "Загрузите настройки подключения заново".into(),
-            ));
+        if patch.revision != self.revision {
+            return Err(AppError::Conflict("Reload connection settings".into()));
         }
-        let mut fields = self.public(&active.values);
+        let mut fields = self.public_values();
         for name in patch.reset {
             if !self.spec.editable(&name) || patch.settings.contains_key(&name) {
-                return Err(AppError::BadRequest("Некорректный сброс параметра".into()));
+                return Err(AppError::BadRequest("Invalid parameter reset".into()));
             }
             fields.remove(&name);
         }
         fields.extend(patch.settings);
-        self.apply(conn, pool, &mut active, fields).await
+        Ok(fields)
     }
 
-    async fn apply(
+    pub(crate) async fn prepare_reload(
         &self,
-        conn: &Connection,
-        pool: &PgPool,
-        active: &mut Applied,
+        client: &Client,
         fields: BTreeMap<String, Value>,
-    ) -> ApiResult<Uuid> {
+    ) -> ApiResult<Option<Value>> {
         let mut values = self
             .spec
             .resolve(fields)
             .map_err(|err| AppError::BadRequest(err.to_string()))?;
-        let stored = values.clone();
         Self::validate(&self.spec, &self.validator, &self.secret_dir, &mut values)
             .await
             .map_err(|err| AppError::BadRequest(err.to_string()))?;
-        self.check_runtime(&conn.client, &values).await?;
-        if values == active.values {
-            return Ok(active.revision);
-        }
-        let mut db = pool.get().await.map_err(internal)?;
-        let applied = conn.client.reconfigure(&conn.id, &values).await;
-        if applied == Err(ReloadError::Rejected) {
-            return Err(AppError::BadRequest("Плагин отклонил настройки".into()));
-        }
-        let result = async {
-            applied.map_err(|_| AppError::BadGateway("Нет подтверждения от плагина".into()))?;
-            self.check_runtime(&conn.client, &values).await?;
-            let count = sql_query(
-                "UPDATE plugin_host_connections SET settings=$1
-                 WHERE instance=$2 AND digest=$3 AND enabled",
-            )
-            .bind::<Jsonb, _>(stored)
-            .bind::<diesel::sql_types::Uuid, _>(conn.instance)
-            .bind::<Text, _>(&conn.digest)
-            .execute(&mut db)
-            .await
-            .map_err(internal)?;
-            if count != 1 {
-                return Err(AppError::Conflict("Подключение изменилось".into()));
+        self.check_runtime(client, &values).await?;
+        Ok((values != self.values).then_some(values))
+    }
+
+    pub(crate) async fn apply_reload(
+        &mut self,
+        client: &Client,
+        id: &str,
+        values: Value,
+    ) -> ApiResult<()> {
+        client.reconfigure(id, &values).await.map_err(|error| {
+            if error == ReloadError::Rejected {
+                AppError::BadRequest("Plugin rejected the settings".into())
+            } else {
+                AppError::BadGateway("No confirmation from plugin".into())
             }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            // No query can observe a candidate before both the RPC and the SQL write succeed.
-            if conn
-                .client
-                .reconfigure(&conn.id, &active.values)
-                .await
-                .is_err()
-            {
-                active.usable = false;
-                return Err(AppError::NotConfigured(
-                    "Не удалось подтвердить откат. Повторно активируйте подключение".into(),
-                ));
-            }
-            return Err(error);
-        }
-        *active = Applied::new(values);
-        Ok(active.revision)
+        })?;
+        self.check_runtime(client, &values).await?;
+        self.values = values;
+        Ok(())
     }
 }
 

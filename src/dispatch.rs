@@ -4,18 +4,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use svod_kernel::{
     AppState,
-    datetime::now_str,
-    events::{Event, EventBus, Publication},
+    events::{EventBus, Publication},
     jobs::JobQueue,
 };
-use svod_plugin_protocol::v2::{Delivery, SubmitRequest, delivery::Kind};
+use svod_plugin_protocol::v3::{Delivery, SubmitRequest, delivery::Kind};
 use tonic::Status;
 use uuid::Uuid;
 
 use crate::{Connection, Registry, Snapshot};
 
 const DISPATCH_JOB: &str = "plugin-host.dispatch";
-const PUBLISHED_EVENT: &str = "plugin-host.published";
+pub(super) const COMMIT_JOB: &str = "plugin-host.commit-event.v1";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,8 +60,6 @@ impl Work {
             .resolve(&registry.snapshot())
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("plugin job target unavailable"))?;
-        let _permit = target.acquire().await?;
-        let _settings = target.settings.ready().await?;
         // Recheck the installation after waiting for a worker slot.
         anyhow::ensure!(
             enabled(&registry, &[self.source.instance])
@@ -85,6 +82,38 @@ impl Work {
 
 pub(crate) fn wire(state: &AppState) {
     let queue = state.require::<dyn JobQueue>();
+    let publisher = Arc::downgrade(state);
+    queue.register(
+        COMMIT_JOB,
+        Arc::new(move |bytes| {
+            let publisher = publisher.clone();
+            Box::pin(async move {
+                let state = publisher
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("plugin host stopped"))?;
+                let event: Publication = serde_json::from_slice(&bytes)?;
+                let registry = state.require::<Registry>();
+                // A replica may claim the job before its next configuration sync.
+                registry.refresh().await?;
+                let snapshot = registry.snapshot();
+                let source = snapshot
+                    .connections
+                    .get(&event.source)
+                    .filter(|c| {
+                        Some(c.instance) == event.instance
+                            && c.services.publishes_event(&event.topic, event.version)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("commit event source unavailable"))?;
+                registry.ensure_current(source).await?;
+                state
+                    .require::<dyn EventBus>()
+                    .router()
+                    .publish(&state, event)
+                    .await?;
+                Ok(())
+            })
+        }),
+    );
     let state = Arc::downgrade(state);
     queue.register(
         DISPATCH_JOB,
@@ -165,22 +194,11 @@ pub(crate) async fn publish(
         payload,
         depth,
     };
-    let (id, fresh) = bus
+    let (id, _) = bus
         .router()
         .publish(state, event)
         .await
         .map_err(super::bridge::status)?;
-    if fresh {
-        // SSE is public. Do not send payload or routing metadata.
-        bus.publish(Event::broadcast(
-            PUBLISHED_EVENT,
-            Uuid::nil(),
-            String::new(),
-            String::new(),
-            String::new(),
-            now_str(),
-        ));
-    }
     Ok(id.to_string())
 }
 
